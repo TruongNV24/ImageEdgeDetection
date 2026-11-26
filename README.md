@@ -43,7 +43,27 @@ ImageEdgeDetection/
 └── requirements.txt
 ```
 
-Các module thuật toán và `main.py` hiện là phần khung ban đầu; chưa có thuật toán hoặc giao diện được triển khai.
+Các module Fourier, Gaussian và Butterworth đã có phần xử lý thuật toán. Giao diện và trình chạy thực nghiệm chưa được triển khai.
+
+## Bộ lọc thông cao Butterworth
+
+Butterworth HPF dùng mặt nạ:
+
+```text
+H(u,v) = 1 / (1 + (D0 / D(u,v))^(2n))
+```
+
+Trong đó `D(u,v)` là khoảng cách từ tần số `(u,v)` đến tâm phổ, `D0` là tần số cắt dương hữu hạn, và `n` là bậc lọc nguyên dương. Thành phần tần số tại tâm được đặt bằng 0 để tránh phép chia cho 0. Có thể gọi `process_butterworth(image, D0, n)` để nhận `butterworth_mask`, `filtered_spectrum` và `result_image`.
+
+## Chạy thực nghiệm
+
+Chạy toàn bộ thực nghiệm có thể lặp lại bằng:
+
+```powershell
+python run_experiments.py
+```
+
+Trình chạy dùng chung ảnh xám tiền xử lý 512×512, ghép đáp ứng nửa-gain `R` cho hai bộ lọc, rồi áp dụng cùng pipeline trị tuyệt đối → chuẩn hóa min-max theo từng ảnh sang `uint8` → ngưỡng Otsu. Mặc định có 468 lượt xử lý: so sánh thuật toán tại `R=60`, khảo sát `R=30, 60, 90, 120`, và khảo sát bậc Butterworth `n=1, 2, 4`. CSV kết quả và tổng hợp theo danh mục cùng ảnh so sánh đại diện được lưu trong `results/experiments/`.
 
 ## Cài đặt môi trường
 
