@@ -19,10 +19,16 @@ from numpy.typing import NDArray
 from algorithms.butterworth import process_butterworth
 from algorithms.gaussian import process_gaussian
 from algorithms.preprocessing import (
+    ImageAnalysis,
     PreprocessingConfig,
+    PreprocessingMode,
+    PreprocessingRecommendation,
+    PreprocessingSelection,
     apply_preprocessing,
     normalize_preprocessing_config,
     preprocess_image,
+    read_image,
+    select_preprocessing,
 )
 
 
@@ -51,9 +57,18 @@ METRIC_FIELDS = (
     "experiment",
     "image_filename",
     "category",
+    "preprocessing_mode",
     "preprocessing_enabled",
     "preprocessing_method",
     "preprocessing_parameters",
+    "preprocessing_recommended_method",
+    "preprocessing_recommendation_explanation",
+    "preprocessing_detected_conditions",
+    "analysis_mean_brightness",
+    "analysis_contrast_standard_deviation",
+    "analysis_noise_estimate",
+    "analysis_salt_pepper_percent",
+    "analysis_edge_density_percent",
     "algorithm",
     "half_gain_radius_R",
     "actual_D0",
@@ -69,9 +84,11 @@ METRIC_FIELDS = (
 SUMMARY_GROUP_FIELDS = (
     "experiment",
     "category",
+    "preprocessing_mode",
     "preprocessing_enabled",
     "preprocessing_method",
     "preprocessing_parameters",
+    "preprocessing_recommended_method",
     "algorithm",
     "half_gain_radius_R",
     "actual_D0",
@@ -96,6 +113,7 @@ class DatasetImage:
     path: Path
     category: str
     image: NDArray[np.uint8]
+    source_grayscale: NDArray[np.uint8] | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +124,9 @@ class ExperimentConfig:
     actual_D0: float
     butterworth_order_n: int | None
     preprocessing: PreprocessingConfig = field(default_factory=PreprocessingConfig)
+    preprocessing_mode: PreprocessingMode = "off"
+    preprocessing_analysis: ImageAnalysis | None = None
+    preprocessing_recommendation: PreprocessingRecommendation | None = None
 
 
 @dataclass(frozen=True)
@@ -250,6 +271,7 @@ def load_preprocessed_dataset(
     prepared_images: list[DatasetImage] = []
     expected_shape: tuple[int, int] | None = None
     for path in discover_dataset_images(dataset_dir):
+        source_grayscale = read_image(path, grayscale=True)
         image = preprocess_image(
             path,
             resize=True,
@@ -268,7 +290,9 @@ def load_preprocessed_dataset(
                 f"preprocessed image shape {image.shape} does not match "
                 f"{expected_shape}: {path}"
             )
-        prepared_images.append(DatasetImage(path, path.parent.name, image))
+        prepared_images.append(
+            DatasetImage(path, path.parent.name, image, source_grayscale)
+        )
     return tuple(prepared_images)
 
 
@@ -328,16 +352,49 @@ def calculate_run_metrics(
     if not math.isfinite(processing_time_seconds) or processing_time_seconds < 0:
         raise ValueError("processing_time_seconds must be finite and non-negative")
     raw_response = postprocessed.raw_response
+    analysis = config.preprocessing_analysis
+    recommendation = config.preprocessing_recommendation
     return {
         "experiment": config.experiment,
         "image_filename": image_filename,
         "category": category,
+        "preprocessing_mode": config.preprocessing_mode,
         "preprocessing_enabled": config.preprocessing.enabled,
         "preprocessing_method": config.preprocessing.method,
         "preprocessing_parameters": json.dumps(
             dict(config.preprocessing.parameters),
             sort_keys=True,
             separators=(",", ":"),
+        ),
+        "preprocessing_recommended_method": (
+            "" if recommendation is None else recommendation.method
+        ),
+        "preprocessing_recommendation_explanation": (
+            "" if recommendation is None else recommendation.explanation
+        ),
+        "preprocessing_detected_conditions": (
+            ""
+            if analysis is None
+            else json.dumps(
+                analysis.conditions,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        ),
+        "analysis_mean_brightness": (
+            "" if analysis is None else analysis.mean_brightness
+        ),
+        "analysis_contrast_standard_deviation": (
+            "" if analysis is None else analysis.contrast_standard_deviation
+        ),
+        "analysis_noise_estimate": (
+            "" if analysis is None else analysis.noise_estimate
+        ),
+        "analysis_salt_pepper_percent": (
+            "" if analysis is None else analysis.salt_pepper_percent
+        ),
+        "analysis_edge_density_percent": (
+            "" if analysis is None else analysis.edge_density_percent
         ),
         "algorithm": config.algorithm,
         "half_gain_radius_R": config.half_gain_radius_R,
@@ -361,12 +418,44 @@ def run_image_experiments(
     plan = build_experiment_plan() if configs is None else tuple(configs)
     runs: list[ExperimentRun] = []
     prepared_by_preprocessing: dict[PreprocessingConfig, np.ndarray] = {}
+    source_grayscale = (
+        dataset_image.image
+        if dataset_image.source_grayscale is None
+        else dataset_image.source_grayscale
+    )
+    selections: dict[
+        tuple[PreprocessingMode, PreprocessingConfig], PreprocessingSelection
+    ] = {}
     for original_config in plan:
+        requested_config = normalize_preprocessing_config(original_config.preprocessing)
+        mode = original_config.preprocessing_mode
+        if mode == "off" and requested_config.enabled:
+            mode = "manual"
+        selection_key = (mode, requested_config)
+        if selection_key not in selections:
+            if (
+                original_config.preprocessing_analysis is not None
+                and original_config.preprocessing_recommendation is not None
+            ):
+                selections[selection_key] = PreprocessingSelection(
+                    mode,
+                    original_config.preprocessing_analysis,
+                    original_config.preprocessing_recommendation,
+                    requested_config,
+                )
+            else:
+                selections[selection_key] = select_preprocessing(
+                    source_grayscale,
+                    mode,
+                    requested_config,
+                )
+        selection = selections[selection_key]
         config = replace(
             original_config,
-            preprocessing=normalize_preprocessing_config(
-                original_config.preprocessing
-            ),
+            preprocessing=selection.applied_config,
+            preprocessing_mode=selection.mode,
+            preprocessing_analysis=selection.analysis,
+            preprocessing_recommendation=selection.recommendation,
         )
         if config.preprocessing not in prepared_by_preprocessing:
             prepared_by_preprocessing[config.preprocessing] = (
@@ -489,6 +578,18 @@ def _preprocessing_slug(config: PreprocessingConfig) -> str:
     return f"with_preprocessing/{config.method}_{parameters}"
 
 
+def _selection_slug(mode: PreprocessingMode, config: PreprocessingConfig) -> str:
+    if mode == "automatic":
+        if not config.enabled:
+            return "automatic/none"
+        parameters = "_".join(
+            f"{name}-{value:g}" if isinstance(value, float) else f"{name}-{value}"
+            for name, value in config.parameters
+        )
+        return f"automatic/{config.method}_{parameters}"
+    return _preprocessing_slug(config)
+
+
 def _save_comparison_sheet(
     output_path: Path,
     original: np.ndarray,
@@ -551,55 +652,112 @@ def run_all_experiments(
     dataset_dir: str | Path = DEFAULT_DATASET_DIR,
     output_dir: str | Path = DEFAULT_OUTPUT_DIR,
     preprocessing_configs: Sequence[PreprocessingConfig] | None = None,
+    *,
+    preprocessing_mode: PreprocessingMode | None = None,
+    manual_preprocessing: PreprocessingConfig | None = None,
 ) -> ExperimentReport:
     """Run the experiment plan for each requested preprocessing state."""
     prepared_images = load_preprocessed_dataset(dataset_dir)
-    detailed_preprocessing_paths = preprocessing_configs is not None
-    if preprocessing_configs is None:
-        preprocessing_states = (PreprocessingConfig(),)
+    if preprocessing_mode is not None and preprocessing_configs is not None:
+        raise ValueError(
+            "specify preprocessing_mode or preprocessing_configs, not both"
+        )
+
+    if preprocessing_mode is not None:
+        if preprocessing_mode not in ("off", "manual", "automatic"):
+            raise ValueError(
+                "preprocessing_mode must be 'off', 'manual', or 'automatic'"
+            )
+        if preprocessing_mode == "manual":
+            manual_config = normalize_preprocessing_config(manual_preprocessing)
+            if not manual_config.enabled:
+                raise ValueError(
+                    "manual_preprocessing must enable a preprocessing method"
+                )
+            state_specs: tuple[
+                tuple[PreprocessingMode, PreprocessingConfig | None], ...
+            ] = (("off", None), ("manual", manual_config))
+        elif preprocessing_mode == "automatic":
+            if manual_preprocessing is not None:
+                raise ValueError(
+                    "manual_preprocessing is only valid in manual mode"
+                )
+            state_specs = (("off", None), ("automatic", None))
+        else:
+            if manual_preprocessing is not None:
+                raise ValueError(
+                    "manual_preprocessing is only valid in manual mode"
+                )
+            state_specs = (("off", None),)
+        detailed_preprocessing_paths = True
+    elif preprocessing_configs is None:
+        state_specs = (("off", None),)
+        detailed_preprocessing_paths = False
     else:
         if not preprocessing_configs:
             raise ValueError("preprocessing_configs must contain at least one state")
-        preprocessing_states = tuple(
+        normalized_states = tuple(
             normalize_preprocessing_config(config)
             for config in preprocessing_configs
         )
-        if len(set(preprocessing_states)) != len(preprocessing_states):
+        if len(set(normalized_states)) != len(normalized_states):
             raise ValueError("preprocessing_configs must not contain duplicates")
-    configs = tuple(
-        replace(config, preprocessing=state)
-        for state in preprocessing_states
-        for config in build_experiment_plan()
-    )
+        state_specs = tuple(
+            ("manual" if state.enabled else "off", state)
+            for state in normalized_states
+        )
+        detailed_preprocessing_paths = True
+
+    plan = build_experiment_plan()
     metrics: list[dict[str, str | float | int | None]] = []
     representatives: dict[
-        tuple[PreprocessingConfig, str],
+        tuple[PreprocessingMode, PreprocessingConfig, str],
         tuple[np.ndarray, dict[ExperimentConfig, np.ndarray]],
     ] = {}
 
     for dataset_image in prepared_images:
-        image_runs = run_image_experiments(dataset_image, configs)
-        metrics.extend(run.metrics for run in image_runs)
-        for state in preprocessing_states:
-            key = (state, dataset_image.category)
-            if key not in representatives:
-                sheet_input = (
-                    dataset_image.image
-                    if not state.enabled
-                    else apply_preprocessing(dataset_image.image, state)
+        source_grayscale = (
+            dataset_image.image
+            if dataset_image.source_grayscale is None
+            else dataset_image.source_grayscale
+        )
+        for mode, requested_config in state_specs:
+            selection = select_preprocessing(
+                source_grayscale,
+                mode,
+                requested_config,
+            )
+            configured_plan = tuple(
+                replace(
+                    config,
+                    preprocessing=selection.applied_config,
+                    preprocessing_mode=selection.mode,
+                    preprocessing_analysis=selection.analysis,
+                    preprocessing_recommendation=selection.recommendation,
                 )
-                state_runs = tuple(
-                    run for run in image_runs if run.config.preprocessing == state
+                for config in plan
+            )
+            image_runs = run_image_experiments(dataset_image, configured_plan)
+            metrics.extend(run.metrics for run in image_runs)
+            key = (
+                mode,
+                selection.applied_config,
+                dataset_image.category,
+            )
+            if key not in representatives:
+                sheet_input = apply_preprocessing(
+                    dataset_image.image,
+                    selection.applied_config,
                 )
                 representatives[key] = (
                     sheet_input,
                     {
                         run.config: run.postprocessed.edge_map.copy()
-                        for run in state_runs
+                        for run in image_runs
                     },
                 )
 
-    expected_run_count = len(prepared_images) * len(configs)
+    expected_run_count = len(prepared_images) * len(plan) * len(state_specs)
     if len(metrics) != expected_run_count:
         raise RuntimeError(
             f"expected {expected_run_count} experiment runs; got {len(metrics)}"
@@ -607,9 +765,9 @@ def run_all_experiments(
 
     destination = Path(output_dir)
     comparison_images: list[Path] = []
-    for state in preprocessing_states:
+    for (mode, state, category), (original, edge_maps) in representatives.items():
         state_directory = (
-            destination / _preprocessing_slug(state)
+            destination / _selection_slug(mode, state)
             if detailed_preprocessing_paths
             else destination
         )
@@ -619,12 +777,10 @@ def run_all_experiments(
         }
         for directory in experiment_dirs.values():
             directory.mkdir(parents=True, exist_ok=True)
-        for category in CATEGORIES:
-            original, edge_maps = representatives[(state, category)]
-            for experiment, directory in experiment_dirs.items():
-                path = directory / f"{category}_comparison.png"
-                _save_comparison_sheet(path, original, experiment, edge_maps)
-                comparison_images.append(path)
+        for experiment, directory in experiment_dirs.items():
+            path = directory / f"{category}_comparison.png"
+            _save_comparison_sheet(path, original, experiment, edge_maps)
+            comparison_images.append(path)
 
     results_csv = destination / "experiment_results.csv"
     summary_csv = destination / "summary_by_category.csv"

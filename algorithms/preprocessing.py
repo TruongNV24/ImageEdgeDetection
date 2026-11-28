@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from numbers import Integral, Real
 from pathlib import Path
-from typing import Mapping
+from typing import Literal, Mapping
 
 import cv2
 import numpy as np
@@ -43,6 +43,40 @@ class PreprocessingConfig:
     parameters: tuple[tuple[str, int | float], ...] = ()
 
 
+PreprocessingMode = Literal["off", "manual", "automatic"]
+
+
+@dataclass(frozen=True)
+class ImageAnalysis:
+    """Heuristic image measurements used to explain preprocessing choices."""
+
+    mean_brightness: float
+    contrast_standard_deviation: float
+    noise_estimate: float
+    salt_pepper_percent: float
+    edge_density_percent: float
+    conditions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PreprocessingRecommendation:
+    """One conservative, rule-based preprocessing recommendation."""
+
+    method: str
+    parameters: tuple[tuple[str, int | float], ...]
+    explanation: str
+
+
+@dataclass(frozen=True)
+class PreprocessingSelection:
+    """Detected evidence, recommendation, mode, and actual applied operation."""
+
+    mode: PreprocessingMode
+    analysis: ImageAnalysis
+    recommendation: PreprocessingRecommendation
+    applied_config: PreprocessingConfig
+
+
 def _validate_image(image: np.ndarray) -> np.ndarray:
     """Validate a supported OpenCV image without modifying it."""
     if not isinstance(image, np.ndarray):
@@ -56,6 +90,194 @@ def _validate_image(image: np.ndarray) -> np.ndarray:
     if image.ndim == 3 and image.shape[2] in (1, 3, 4):
         return image
     raise ValueError("image must be grayscale or have 1, 3, or 4 channels")
+
+
+def analyze_grayscale_image(image: np.ndarray) -> ImageAnalysis:
+    """Measure brightness, contrast, impulse noise, noise level, and edge content."""
+    source = _validate_image(image)
+    if source.ndim != 2:
+        raise ValueError("image analysis requires a 2D grayscale image")
+
+    pixels = source.astype(np.float32)
+    mean_brightness = float(np.mean(pixels))
+    contrast = float(np.std(pixels))
+    dark_percent = float(np.count_nonzero(source <= 40) * 100.0 / source.size)
+    bright_percent = float(np.count_nonzero(source >= 220) * 100.0 / source.size)
+
+    if min(source.shape) >= 3:
+        local_median = cv2.medianBlur(source, 3)
+        isolated_extremes = (
+            ((source <= 2) & (local_median >= 40))
+            | ((source >= 253) & (local_median <= 215))
+        )
+        salt_pepper_percent = float(
+            np.count_nonzero(isolated_extremes) * 100.0 / source.size
+        )
+
+        laplacian = cv2.Laplacian(pixels, cv2.CV_32F, ksize=1)
+        laplacian_median = float(np.median(laplacian))
+        laplacian_mad = float(np.median(np.abs(laplacian - laplacian_median)))
+        noise_estimate = laplacian_mad / (0.6745 * np.sqrt(20.0))
+
+        gradient_x = cv2.Sobel(pixels, cv2.CV_32F, 1, 0, ksize=3)
+        gradient_y = cv2.Sobel(pixels, cv2.CV_32F, 0, 1, ksize=3)
+        gradient_magnitude = cv2.magnitude(gradient_x, gradient_y)
+        edge_density_percent = float(
+            np.count_nonzero(gradient_magnitude >= 160.0) * 100.0 / source.size
+        )
+    else:
+        salt_pepper_percent = 0.0
+        noise_estimate = 0.0
+        edge_density_percent = 0.0
+
+    underexposed = mean_brightness < 70.0 or (
+        mean_brightness < 100.0 and dark_percent >= 35.0
+    )
+    overexposed = mean_brightness > 190.0 or (
+        mean_brightness > 160.0 and bright_percent >= 35.0
+    )
+    low_contrast = contrast < 32.0 and not underexposed and not overexposed
+    salt_pepper_noise = salt_pepper_percent >= 0.1
+    noisy = noise_estimate >= 8.0
+    edge_rich = edge_density_percent >= 8.0
+
+    conditions = tuple(
+        label
+        for detected, label in (
+            (underexposed, "underexposed"),
+            (overexposed, "overexposed"),
+            (low_contrast, "low contrast"),
+            (noisy, "noise detected"),
+            (salt_pepper_noise, "salt-and-pepper noise"),
+            (edge_rich, "edge-rich content"),
+        )
+        if detected
+    )
+    if not conditions:
+        conditions = ("no significant issue detected",)
+
+    return ImageAnalysis(
+        mean_brightness=mean_brightness,
+        contrast_standard_deviation=contrast,
+        noise_estimate=float(noise_estimate),
+        salt_pepper_percent=salt_pepper_percent,
+        edge_density_percent=edge_density_percent,
+        conditions=conditions,
+    )
+
+
+def recommend_preprocessing(analysis: ImageAnalysis) -> PreprocessingRecommendation:
+    """Choose one conservative method using explicit precedence for overlaps."""
+    if not isinstance(analysis, ImageAnalysis):
+        raise TypeError("analysis must be an ImageAnalysis")
+
+    conditions = set(analysis.conditions)
+    if "salt-and-pepper noise" in conditions:
+        method = "median"
+        parameters: dict[str, int | float] = {"kernel_size": 3}
+        selected_conditions = {"salt-and-pepper noise"}
+        explanation = (
+            f"Isolated black/white impulses affect {analysis.salt_pepper_percent:.2f}% "
+            "of pixels; a 3×3 median blur targets impulse noise."
+        )
+    elif "noise detected" in conditions:
+        if "edge-rich content" in conditions:
+            method = "bilateral"
+            parameters = {
+                "diameter": 9,
+                "sigma_color": 75.0,
+                "sigma_space": 75.0,
+            }
+            explanation = (
+                f"The estimated noise level is {analysis.noise_estimate:.1f} intensity "
+                "levels and edge content is substantial; bilateral filtering is "
+                "chosen to balance denoising with edge preservation."
+            )
+            selected_conditions = {"noise detected", "edge-rich content"}
+        else:
+            method = "gaussian"
+            parameters = {"kernel_size": 5, "sigma": 0.0}
+            explanation = (
+                f"The estimated noise level is {analysis.noise_estimate:.1f} intensity "
+                "levels without strong edge content; a mild spatial Gaussian blur "
+                "is recommended."
+            )
+            selected_conditions = {"noise detected"}
+    elif "underexposed" in conditions:
+        method = "gamma"
+        parameters = {"gamma": 0.7}
+        selected_conditions = {"underexposed"}
+        explanation = (
+            f"Mean brightness is {analysis.mean_brightness:.1f}/255; gamma 0.7 "
+            "brightens shadows while retaining the existing intensity ordering."
+        )
+    elif "overexposed" in conditions:
+        method = "brightness_contrast"
+        parameters = {"brightness": -20.0, "contrast": 1.0}
+        selected_conditions = {"overexposed"}
+        explanation = (
+            f"Mean brightness is {analysis.mean_brightness:.1f}/255; a modest "
+            "negative brightness offset reduces highlight intensity."
+        )
+    elif "low contrast" in conditions:
+        method = "clahe"
+        parameters = {"clip_limit": 2.0, "tile_grid_size": 8}
+        selected_conditions = {"low contrast"}
+        explanation = (
+            f"Grayscale standard deviation is {analysis.contrast_standard_deviation:.1f}; "
+            "CLAHE is recommended to improve local contrast."
+        )
+    else:
+        method = "none"
+        parameters = {}
+        selected_conditions = set()
+        explanation = "No measured condition crossed the heuristic thresholds."
+
+    deferred = conditions - selected_conditions - {
+        "edge-rich content",
+        "no significant issue detected",
+    }
+    if deferred:
+        explanation += (
+            " Other detected issues were left untreated to avoid stacking "
+            "multiple preprocessing methods."
+        )
+    return PreprocessingRecommendation(
+        method=method,
+        parameters=tuple(sorted(parameters.items())),
+        explanation=explanation,
+    )
+
+
+def select_preprocessing(
+    image: np.ndarray,
+    mode: PreprocessingMode,
+    manual_config: PreprocessingConfig | None = None,
+) -> PreprocessingSelection:
+    """Resolve OFF, MANUAL, or AUTOMATIC without applying more than one method."""
+    if mode not in ("off", "manual", "automatic"):
+        raise ValueError("mode must be 'off', 'manual', or 'automatic'")
+
+    analysis = analyze_grayscale_image(image)
+    recommendation = recommend_preprocessing(analysis)
+    if mode == "off":
+        applied_config = PreprocessingConfig()
+    elif mode == "manual":
+        applied_config = normalize_preprocessing_config(manual_config)
+    elif recommendation.method == "none":
+        applied_config = PreprocessingConfig()
+    else:
+        applied_config = make_preprocessing_config(
+            True,
+            recommendation.method,
+            dict(recommendation.parameters),
+        )
+    return PreprocessingSelection(
+        mode=mode,
+        analysis=analysis,
+        recommendation=recommendation,
+        applied_config=applied_config,
+    )
 
 
 def _validate_finite_number(value: Real, name: str, *, minimum: float | None = None) -> float:

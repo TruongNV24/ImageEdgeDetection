@@ -6,6 +6,7 @@ import pytest
 
 from algorithms.preprocessing import (
     PreprocessingConfig,
+    analyze_grayscale_image,
     apply_preprocessing,
     adjust_brightness,
     adjust_contrast,
@@ -18,9 +19,11 @@ from algorithms.preprocessing import (
     make_preprocessing_config,
     median_filter,
     preprocess_image,
+    recommend_preprocessing,
     read_image,
     resize_with_padding,
     rotate_image,
+    select_preprocessing,
     to_grayscale,
 )
 
@@ -520,3 +523,121 @@ def test_disabled_preprocessing_is_a_copy(gray_image: np.ndarray) -> None:
     np.testing.assert_array_equal(result, gray_image)
     assert result is not gray_image
     assert make_preprocessing_config(True, "none") == PreprocessingConfig()
+
+
+@pytest.mark.parametrize(
+    ("image", "condition", "method"),
+    [
+        (np.full((48, 48), 45, dtype=np.uint8), "underexposed", "gamma"),
+        (
+            np.full((48, 48), 230, dtype=np.uint8),
+            "overexposed",
+            "brightness_contrast",
+        ),
+        (
+            np.tile(np.linspace(110, 145, 64, dtype=np.uint8), (64, 1)),
+            "low contrast",
+            "clahe",
+        ),
+    ],
+)
+def test_analysis_recommends_conservative_exposure_and_contrast_methods(
+    image: np.ndarray,
+    condition: str,
+    method: str,
+) -> None:
+    analysis = analyze_grayscale_image(image)
+
+    recommendation = recommend_preprocessing(analysis)
+
+    assert condition in analysis.conditions
+    assert recommendation.method == method
+    assert dict(recommendation.parameters)
+
+
+def test_analysis_distinguishes_gaussian_noise_from_edge_preserving_noise() -> None:
+    random = np.random.default_rng(42)
+    smooth = np.tile(
+        np.linspace(60, 190, 128, dtype=np.float32),
+        (128, 1),
+    )
+    smooth_noisy = np.clip(
+        smooth + random.normal(0, 12, smooth.shape),
+        0,
+        255,
+    ).astype(np.uint8)
+    edge_pattern = np.tile(
+        np.where(np.arange(128) // 8 % 2, 200, 55).astype(np.float32),
+        (128, 1),
+    )
+    edge_noisy = np.clip(
+        edge_pattern + random.normal(0, 10, edge_pattern.shape),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    smooth_analysis = analyze_grayscale_image(smooth_noisy)
+    edge_analysis = analyze_grayscale_image(edge_noisy)
+
+    assert recommend_preprocessing(smooth_analysis).method == "gaussian"
+    assert "noise detected" in edge_analysis.conditions
+    assert "edge-rich content" in edge_analysis.conditions
+    assert recommend_preprocessing(edge_analysis).method == "bilateral"
+
+
+def test_impulse_noise_takes_priority_over_overlapping_findings() -> None:
+    image = np.full((64, 64), 120, dtype=np.uint8)
+    random = np.random.default_rng(7)
+    coordinates = random.integers(0, 64, size=(180, 2))
+    for index, (row, column) in enumerate(coordinates):
+        image[row, column] = 0 if index % 2 else 255
+
+    analysis = analyze_grayscale_image(image)
+    recommendation = recommend_preprocessing(analysis)
+
+    assert "salt-and-pepper noise" in analysis.conditions
+    assert "low contrast" in analysis.conditions
+    assert recommendation.method == "median"
+    assert "avoid stacking" in recommendation.explanation
+
+
+def test_no_issue_selects_none_and_automatic_selection_uses_one_operation() -> None:
+    image = np.tile(
+        np.linspace(40, 216, 128, dtype=np.uint8),
+        (128, 1),
+    )
+
+    selection = select_preprocessing(image, "automatic")
+
+    assert selection.recommendation.method == "none"
+    assert selection.applied_config == PreprocessingConfig()
+    assert selection.mode == "automatic"
+
+
+@pytest.mark.parametrize(
+    ("image", "error"),
+    [
+        (np.array([], dtype=np.uint8), ValueError),
+        (np.zeros((4, 4, 3), dtype=np.uint8), ValueError),
+        (np.zeros((4, 4), dtype=np.uint16), TypeError),
+    ],
+)
+def test_image_analysis_rejects_invalid_grayscale_inputs(
+    image: np.ndarray,
+    error: type[Exception],
+) -> None:
+    with pytest.raises(error):
+        analyze_grayscale_image(image)
+
+
+def test_off_selection_preserves_input_and_manual_selection_is_not_overridden() -> None:
+    image = np.full((16, 16), 45, dtype=np.uint8)
+    manual = make_preprocessing_config(True, "median", {"kernel_size": 5})
+
+    off = select_preprocessing(image, "off", manual)
+    manual_selection = select_preprocessing(image, "manual", manual)
+    automatic = select_preprocessing(image, "automatic", manual)
+
+    assert off.applied_config == PreprocessingConfig()
+    assert manual_selection.applied_config == manual
+    assert automatic.applied_config.method == "gamma"

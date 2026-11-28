@@ -116,21 +116,46 @@ Butterworth hoặc so sánh cả hai, và xem phổ tần số, đáp ứng, ả
 các thống kê cho từng thuật toán. Tham số `R` dùng ánh xạ nửa-gain như trình
 chạy thực nghiệm; tham số `n` chỉ áp dụng cho Butterworth.
 
-Trong phần `OPTIONAL PREPROCESSING`, bật/tắt tiền xử lý và chọn một phương pháp:
-Median Blur, Gaussian Blur không gian, Bilateral Filter, Brightness + Contrast,
-Gamma Correction hoặc CLAHE. Ảnh xám trước/sau được hiển thị cạnh nhau. Nút
-`Run processing` dùng trạng thái tiền xử lý hiện tại; `Compare Preprocessing`
-chạy OFF và ON trên cùng ảnh, thuật toán, `R`, `n`. Thống kê và biểu đồ được
-tách theo từng trạng thái.
+Trong phần `OPTIONAL PREPROCESSING`, chọn một trong ba chế độ:
+
+- `OFF`: chỉ resize/padding và chuyển ảnh xám như pipeline Stage 4 OFF.
+- `MANUAL`: giữ các phương pháp và tham số tùy chỉnh gồm Median Blur, Gaussian
+  Blur không gian, Bilateral Filter, Brightness + Contrast, Gamma Correction và
+  CLAHE.
+- `AUTOMATIC`: phân tích ảnh xám nguồn, hiển thị điều kiện, số đo, lý do và tham
+  số, rồi áp dụng tối đa một phương pháp được khuyến nghị. Có thể đổi sang
+  `MANUAL` hoặc `OFF` để ghi đè.
+
+Lựa chọn tự động là heuristic, không phải phân loại hoàn hảo. Nó dùng ngưỡng
+trên độ sáng trung bình, độ lệch chuẩn, ước lượng nhiễu Laplacian-MAD, tỷ lệ
+điểm đen/trắng cô lập và mật độ gradient. Quy tắc ưu tiên là: nhiễu
+salt-and-pepper → Median Blur; nhiễu có nhiều cạnh → Bilateral Filter; nhiễu
+khác → Gaussian Blur; thiếu sáng → Gamma; quá sáng → giảm brightness; tương
+phản thấp → CLAHE; nếu không có vấn đề đáng kể → None. Khi nhiều điều kiện
+chồng lấp, chỉ áp dụng một phương pháp theo thứ tự này; các điều kiện còn lại
+vẫn được ghi nhận nhưng không xử lý thêm. Ảnh xám trước/sau được hiển thị cạnh
+nhau. Nút `Compare Preprocessing` so sánh OFF với trạng thái MANUAL hoặc
+AUTOMATIC trên cùng ảnh, thuật toán, `R`, `n`.
+
+Các ngưỡng hiện tại để kết quả có thể giải thích và lặp lại: noise estimate
+`>= 8`, isolated salt/pepper `>= 0.1%`, mật độ gradient cạnh `>= 8%`, độ lệch
+chuẩn tương phản `< 32`, thiếu sáng khi mean `< 70` (hoặc `< 100` với ít nhất
+35% pixel `<= 40`), quá sáng khi mean `> 190` (hoặc `> 160` với ít nhất 35%
+pixel `>= 220`). Tham số tự động là median `3×3`, Gaussian `5×5`, bilateral
+diameter `9`/sigma `75`, gamma `0.7`, brightness `-20`/contrast `1.0`, và CLAHE
+clip limit `2`/grid `8`. Đây là các heuristic nhẹ để gợi ý, không phải bảo đảm
+tối ưu cho mọi loại ảnh.
 
 `Save Results · PNG` lưu các mảng ảnh thực tế theo thư mục
 `without_preprocessing/` hoặc `with_preprocessing/<method>_<parameters>/`.
 `Export Statistics · CSV` xuất mỗi thuật toán và trạng thái trên một dòng, kèm
-cấu hình tiền xử lý. Nút `Run Dataset Experiments` chạy 13 cấu hình bộ lọc trên
-36 ảnh ở cả hai trạng thái (936 lượt); kết quả mới được lưu trong thư mục con
-được tạo riêng dưới `results/experiments/gui_runs/`, không ghi đè kết quả thực
-nghiệm hiện có. Lệnh `python run_experiments.py` vẫn chạy baseline 468 lượt như
-trước.
+cấu hình thực tế, chế độ, khuyến nghị và các số đo phân tích. Ảnh PNG ở chế độ
+AUTOMATIC được lưu dưới `automatic/`. Nút `Run Dataset Experiments` chạy 13 cấu
+hình bộ lọc trên 36 ảnh; OFF chạy 468 lượt, còn MANUAL/AUTOMATIC chạy thêm trạng
+thái OFF để đối chiếu (936 lượt). Trong AUTOMATIC, khuyến nghị được tính riêng
+cho từng ảnh. Kết quả mới được lưu trong thư mục con được tạo riêng dưới
+`results/experiments/gui_runs/`, không ghi đè kết quả thực nghiệm hiện có. Lệnh
+`python run_experiments.py` vẫn chạy baseline 468 lượt như trước.
 
 Các chỉ số giữ nguyên định nghĩa của trình chạy thực nghiệm: thời gian tính cho
 bộ lọc và hậu xử lý (không tính bước tiền xử lý), mật độ biên là tỷ lệ pixel

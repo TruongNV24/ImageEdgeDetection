@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from threading import Thread
-from tkinter import BooleanVar, StringVar, filedialog, messagebox
+from tkinter import StringVar, filedialog, messagebox
 from typing import cast
 
 import customtkinter as ctk
@@ -18,6 +18,8 @@ from PIL import Image, ImageOps
 
 from algorithms.preprocessing import (
     PreprocessingConfig,
+    PreprocessingMode,
+    PreprocessingSelection,
     make_preprocessing_config,
 )
 from run_experiments import (
@@ -44,6 +46,7 @@ from ui.processing import (
     ImageProcessingResult,
     PreprocessingComparisonResult,
     compare_preprocessing,
+    prepare_image_details,
     prepare_image_preview,
     process_image,
 )
@@ -123,8 +126,10 @@ class ImageEdgeDetectionApp:
         self.comparison_panels: dict[str, ImagePanel] = {}
         self.statistics_values: dict[str, dict[str, ctk.CTkLabel]] = {}
         self.statistics_notes: dict[str, dict[str, ctk.CTkLabel]] = {}
-        self.preprocessing_enabled_var = BooleanVar(value=False)
+        self.preprocessing_mode_var = StringVar(value="OFF")
         self.preprocessing_method_var = StringVar(value="None")
+        self.preprocessing_analysis_label: ctk.CTkLabel | None = None
+        self.preview_preprocessing_selection: PreprocessingSelection | None = None
         self.preprocessing_parameter_vars: dict[str, StringVar] = {}
         self.preprocessing_parameter_entries: list[ctk.CTkEntry] = []
         self.comparison_charts: ComparisonCharts | None = None
@@ -419,19 +424,22 @@ class ImageEdgeDetectionApp:
             font=ctk.CTkFont(size=10, weight="bold"),
             anchor="w",
         ).grid(row=18, column=0, sticky="ew", padx=18, pady=(0, 7))
-        self.preprocessing_switch = ctk.CTkSwitch(
+        self.preprocessing_mode_selector = ctk.CTkSegmentedButton(
             sidebar,
-            text="Enable for processing",
-            variable=self.preprocessing_enabled_var,
-            command=self._on_preprocessing_configuration_changed,
-            progress_color=ACCENT,
-            button_color=ACCENT,
-            button_hover_color="#7cdbcf",
+            values=["OFF", "MANUAL", "AUTOMATIC"],
+            variable=self.preprocessing_mode_var,
+            command=self._on_preprocessing_mode_change,
+            selected_color="#28645d",
+            selected_hover_color="#31766d",
+            unselected_color="#232731",
+            unselected_hover_color="#2b303b",
             text_color=TEXT,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=10, weight="bold"),
+            corner_radius=8,
+            height=32,
         )
-        self.preprocessing_switch.grid(
-            row=19, column=0, sticky="w", padx=18, pady=(0, 9)
+        self.preprocessing_mode_selector.grid(
+            row=19, column=0, sticky="ew", padx=16, pady=(0, 9)
         )
         self.preprocessing_method_menu = ctk.CTkOptionMenu(
             sidebar,
@@ -462,6 +470,19 @@ class ImageEdgeDetectionApp:
         )
         self.preprocessing_parameters_frame.grid_columnconfigure(1, weight=1)
         self._rebuild_preprocessing_parameter_entries("none")
+        self.preprocessing_analysis_label = ctk.CTkLabel(
+            sidebar,
+            text="Select an image to analyze its conditions.",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10),
+            anchor="w",
+            justify="left",
+            wraplength=220,
+        )
+        self.preprocessing_analysis_label.grid(
+            row=22, column=0, sticky="ew", padx=18, pady=(6, 2)
+        )
+        self._update_preprocessing_control_state()
 
     def _rebuild_preprocessing_parameter_entries(self, method: str) -> None:
         for child in self.preprocessing_parameters_frame.winfo_children():
@@ -512,13 +533,28 @@ class ImageEdgeDetectionApp:
         self._rebuild_preprocessing_parameter_entries(method)
         self._on_preprocessing_configuration_changed()
 
+    def _current_preprocessing_mode(self) -> PreprocessingMode:
+        modes: dict[str, PreprocessingMode] = {
+            "OFF": "off",
+            "MANUAL": "manual",
+            "AUTOMATIC": "automatic",
+        }
+        mode = modes.get(self.preprocessing_mode_var.get())
+        if mode is None:
+            raise ValueError(
+                f"unsupported preprocessing mode: {self.preprocessing_mode_var.get()}"
+            )
+        return mode
+
     def _current_preprocessing_config(
         self,
         *,
         enabled: bool | None = None,
     ) -> PreprocessingConfig:
         is_enabled = (
-            self.preprocessing_enabled_var.get() if enabled is None else enabled
+            self._current_preprocessing_mode() == "manual"
+            if enabled is None
+            else enabled
         )
         label = self.preprocessing_method_var.get()
         method = PREPROCESSING_LABEL_TO_ID.get(label)
@@ -547,11 +583,18 @@ class ImageEdgeDetectionApp:
         return make_preprocessing_config(True, method, values)
 
     @staticmethod
-    def _preprocessing_description(config: PreprocessingConfig) -> str:
-        if not config.enabled:
+    def _preprocessing_description(
+        config: PreprocessingConfig,
+        mode: PreprocessingMode | None = None,
+    ) -> str:
+        if mode == "off":
             return "OFF · mandatory preparation only"
+        if mode == "automatic" and not config.enabled:
+            return "AUTOMATIC · no optional operation recommended"
+        if not config.enabled:
+            return "MANUAL · no optional operation selected"
         if config.method == "none":
-            return "ON · no optional operation selected"
+            return "MANUAL · no optional operation selected"
         values = ", ".join(
             f"{name}={value:g}" if isinstance(value, float) else f"{name}={value}"
             for name, value in config.parameters
@@ -560,11 +603,34 @@ class ImageEdgeDetectionApp:
             config.method,
             config.method.replace("_", " ").title(),
         )
-        return f"ON · {label} · {values}"
+        prefix = "AUTOMATIC" if mode == "automatic" else "MANUAL"
+        return f"{prefix} · {label} · {values}"
+
+    def _update_preprocessing_control_state(self) -> None:
+        manual = self.preprocessing_mode_var.get() == "MANUAL"
+        state = "normal" if manual else "disabled"
+        self.preprocessing_method_menu.configure(state=state)
+        for entry in self.preprocessing_parameter_entries:
+            entry.configure(state=state)
+
+    def _on_preprocessing_mode_change(self, mode: str) -> None:
+        if mode not in ("OFF", "MANUAL", "AUTOMATIC"):
+            self.status_var.set(f"Unsupported preprocessing mode: {mode}")
+            return
+        self.preprocessing_mode_var.set(mode)
+        self._update_preprocessing_control_state()
+        self._invalidate_results()
+        self._refresh_preprocessing_preview()
+        self._update_action_states()
+        self.status_var.set(
+            f"Preprocessing mode changed to {mode}. Run processing to refresh results."
+        )
 
     def _on_preprocessing_configuration_changed(
         self, _event: object = None
     ) -> None:
+        if self._current_preprocessing_mode() != "manual":
+            return
         self._invalidate_results()
         try:
             config = self._current_preprocessing_config()
@@ -572,33 +638,33 @@ class ImageEdgeDetectionApp:
             self.status_var.set(f"Invalid preprocessing settings: {error}")
             if self.current_page == "processing":
                 self._refresh_preprocessing_preview(
-                    preprocessing=PreprocessingConfig()
+                    preprocessing=PreprocessingConfig(),
+                    mode="off",
                 )
                 if "preprocessed" in self.result_panels:
                     self.result_panels["preprocessed"].show_empty_state(
                         f"Invalid preprocessing settings: {error}"
                     )
+                self._update_action_states()
             return
         if self.current_page == "processing":
-            self._refresh_preprocessing_preview(preprocessing=config)
-        if config.enabled:
+            self._refresh_preprocessing_preview(
+                preprocessing=config,
+                mode="manual",
+            )
+        if config.enabled and config.method != "none":
             self.status_var.set(
                 f"Preprocessing configured · {self._preprocessing_description(config)}"
             )
-        elif (
-            self.preprocessing_enabled_var.get()
-            and config.method == "none"
-        ):
-            self.status_var.set(
-                "Preprocessing is enabled, but no optional method is selected."
-            )
         else:
-            self.status_var.set("Optional preprocessing disabled.")
+            self.status_var.set("Manual preprocessing is set to None.")
+        self._update_action_states()
 
     def _refresh_preprocessing_preview(
         self,
         *,
         preprocessing: PreprocessingConfig | None = None,
+        mode: PreprocessingMode | None = None,
     ) -> None:
         if self.selected_image is None:
             if "original" in self.result_panels:
@@ -609,16 +675,25 @@ class ImageEdgeDetectionApp:
                 self.result_panels["preprocessed"].show_empty_state(
                     "The FFT input will appear after selecting an image."
                 )
+            self.preview_preprocessing_selection = None
+            if self.preprocessing_analysis_label is not None:
+                self.preprocessing_analysis_label.configure(
+                    text="Select an image to analyze its conditions."
+                )
             return
         try:
+            selected_mode = mode or self._current_preprocessing_mode()
             config = (
-                self._current_preprocessing_config()
+                self._current_preprocessing_config(enabled=True)
+                if preprocessing is None and selected_mode == "manual"
+                else PreprocessingConfig()
                 if preprocessing is None
                 else preprocessing
             )
-            original, processed, source_size, config = prepare_image_preview(
+            original, processed, source_size, selection = prepare_image_details(
                 self.selected_image,
                 config,
+                preprocessing_mode=selected_mode,
             )
         except (OSError, TypeError, ValueError, cv2.error) as error:
             LOGGER.exception("Could not prepare preprocessing preview")
@@ -642,8 +717,50 @@ class ImageEdgeDetectionApp:
                 self.result_panels["preprocessed"].show_empty_state(
                     f"Preprocessing unavailable: {error}"
                 )
+            self.preview_preprocessing_selection = None
+            if self.preprocessing_analysis_label is not None:
+                self.preprocessing_analysis_label.configure(
+                    text=f"Image analysis unavailable: {error}"
+                )
             return
 
+        self.preview_preprocessing_selection = selection
+        analysis = selection.analysis
+        recommendation = selection.recommendation
+        recommended_label = PREPROCESSING_ID_TO_LABEL.get(
+            recommendation.method,
+            recommendation.method,
+        )
+        recommended_parameters = ", ".join(
+            f"{name}={value:g}" if isinstance(value, float) else f"{name}={value}"
+            for name, value in recommendation.parameters
+        )
+        applied_description = self._preprocessing_description(
+            selection.applied_config,
+            selection.mode,
+        )
+        if self.preprocessing_analysis_label is not None:
+            self.preprocessing_analysis_label.configure(
+                text=(
+                    "Detected: "
+                    + ", ".join(analysis.conditions)
+                    + "\n"
+                    + (
+                        f"Mean {analysis.mean_brightness:.1f} · "
+                        f"contrast σ {analysis.contrast_standard_deviation:.1f} · "
+                        f"noise {analysis.noise_estimate:.1f} · "
+                        f"impulses {analysis.salt_pepper_percent:.2f}%"
+                    )
+                    + f"\nRecommended: {recommended_label}"
+                    + (
+                        f" · {recommended_parameters}"
+                        if recommended_parameters
+                        else ""
+                    )
+                    + f"\n{recommendation.explanation}"
+                    + f"\nApplied: {applied_description}"
+                )
+            )
         width, height = source_size
         filename = (
             self.selected_image_path.name
@@ -656,7 +773,7 @@ class ImageEdgeDetectionApp:
         if "preprocessed" in self.result_panels:
             self.result_panels["preprocessed"].show_array(
                 processed,
-                detail=self._preprocessing_description(config),
+                detail=applied_description,
             )
         if "original" in self.comparison_panels:
             self.comparison_panels["original"].show_array(original, detail=detail)
@@ -1147,7 +1264,10 @@ class ImageEdgeDetectionApp:
         if self.showing_preprocessing_comparison:
             return tuple(
                 f"{state} · {algorithm}"
-                for state in ("OFF", "ON")
+                for state in (
+                    "OFF",
+                    self.preprocessing_mode_var.get(),
+                )
                 for algorithm in algorithms
             )
         return tuple(algorithms)
@@ -1356,14 +1476,31 @@ class ImageEdgeDetectionApp:
         if self._active_run_id is not None:
             return
         try:
-            preprocessing = self._current_preprocessing_config(
-                enabled=True if preprocessing_comparison else None
+            preprocessing_mode = self._current_preprocessing_mode()
+            preprocessing = (
+                self._current_preprocessing_config(enabled=True)
+                if preprocessing_mode == "manual"
+                else PreprocessingConfig()
             )
-            if (
-                preprocessing_comparison
-                and preprocessing.method == "none"
-            ):
-                raise ValueError("select a preprocessing method before comparing")
+            if preprocessing_comparison:
+                if preprocessing_mode == "off":
+                    raise ValueError(
+                        "select MANUAL or AUTOMATIC mode before comparing"
+                    )
+                if preprocessing_mode == "manual" and (
+                    not preprocessing.enabled or preprocessing.method == "none"
+                ):
+                    raise ValueError("select a manual preprocessing method to compare")
+                if (
+                    preprocessing_mode == "automatic"
+                    and (
+                        self.preview_preprocessing_selection is None
+                        or not self.preview_preprocessing_selection.applied_config.enabled
+                    )
+                ):
+                    raise ValueError(
+                        "the automatic recommendation did not select a method"
+                    )
         except (TypeError, ValueError) as error:
             self.status_var.set(f"Invalid preprocessing settings: {error}")
             return
@@ -1391,7 +1528,8 @@ class ImageEdgeDetectionApp:
         self.run_button.configure(state="disabled", text="Processing…")
         if preprocessing_comparison:
             self.status_var.set(
-                f"Comparing preprocessing OFF/ON · {algorithm} · please wait…"
+                f"Comparing preprocessing OFF/{preprocessing_mode.upper()} · "
+                f"{algorithm} · please wait…"
             )
         else:
             self.status_var.set(f"Processing {algorithm} · please wait…")
@@ -1408,6 +1546,7 @@ class ImageEdgeDetectionApp:
                 radius,
                 order,
                 preprocessing,
+                preprocessing_mode,
                 preprocessing_comparison,
             ),
             daemon=True,
@@ -1423,6 +1562,7 @@ class ImageEdgeDetectionApp:
         radius: float,
         order: int,
         preprocessing: PreprocessingConfig,
+        preprocessing_mode: PreprocessingMode,
         preprocessing_comparison: bool,
     ) -> None:
         try:
@@ -1435,6 +1575,7 @@ class ImageEdgeDetectionApp:
                     radius,
                     order,
                     preprocessing,
+                    preprocessing_mode=preprocessing_mode,
                 )
             else:
                 output = process_image(
@@ -1445,6 +1586,7 @@ class ImageEdgeDetectionApp:
                     radius,
                     order,
                     preprocessing,
+                    preprocessing_mode=preprocessing_mode,
                 )
         except Exception as error:
             LOGGER.exception("Image processing failed for %s", filename)
@@ -1473,7 +1615,9 @@ class ImageEdgeDetectionApp:
         if isinstance(output, PreprocessingComparisonResult):
             algorithm_count = len(output.with_preprocessing.algorithm_results)
             self.status_var.set(
-                "Preprocessing OFF/ON comparison complete · "
+                "Preprocessing OFF/"
+                f"{output.with_preprocessing.preprocessing_selection.mode.upper()} "
+                "comparison complete · "
                 f"{algorithm_count} algorithm(s) in each state"
             )
         else:
@@ -1530,7 +1674,8 @@ class ImageEdgeDetectionApp:
             self.result_panels["preprocessed"].show_array(
                 output.preprocessed_grayscale_image,
                 detail=self._preprocessing_description(
-                    output.preprocessing_config
+                    output.preprocessing_config,
+                    output.preprocessing_selection.mode,
                 ),
             )
             self.result_panels["magnitude"].show_array(output.magnitude_spectrum)
@@ -1596,18 +1741,24 @@ class ImageEdgeDetectionApp:
         )
         self.result_panels["preprocessed"].show_array(
             on.preprocessed_grayscale_image,
-            detail=self._preprocessing_description(output.preprocessing_config),
+            detail=self._preprocessing_description(
+                output.preprocessing_config,
+                on.preprocessing_selection.mode,
+            ),
         )
         self.result_panels["magnitude"].show_arrays(
             (
                 (off.magnitude_spectrum, "OFF"),
-                (on.magnitude_spectrum, "ON"),
+                (on.magnitude_spectrum, on.preprocessing_selection.mode.upper()),
             )
         )
 
         labeled_results = tuple(
             (state, result)
-            for state, image_result in (("OFF", off), ("ON", on))
+            for state, image_result in (
+                ("OFF", off),
+                (on.preprocessing_selection.mode.upper(), on),
+            )
             for result in image_result.algorithm_results
         )
         if self.comparison_charts is not None:
@@ -1645,10 +1796,11 @@ class ImageEdgeDetectionApp:
                 for state, result in labeled_results
             )
         )
+        on_label = on.preprocessing_selection.mode.upper()
         self.comparison_panels["original"].show_arrays(
             (
                 (off.grayscale_image, "OFF"),
-                (on.grayscale_image, "ON"),
+                (on.grayscale_image, on_label),
             )
         )
         for algorithm in ("Gaussian", "Butterworth"):
@@ -1800,11 +1952,19 @@ class ImageEdgeDetectionApp:
         selected_method = PREPROCESSING_LABEL_TO_ID.get(
             self.preprocessing_method_var.get()
         )
+        mode = self.preprocessing_mode_var.get()
+        can_compare_preprocessing = (
+            mode == "MANUAL" and selected_method not in (None, "none")
+        ) or (
+            mode == "AUTOMATIC"
+            and self.preview_preprocessing_selection is not None
+            and self.preview_preprocessing_selection.applied_config.enabled
+        )
         self.preprocessing_compare_button.configure(
             state=(
                 "normal"
                 if self.selected_image is not None
-                and selected_method not in (None, "none")
+                and can_compare_preprocessing
                 and not busy
                 else "disabled"
             )
@@ -1975,9 +2135,17 @@ class ImageEdgeDetectionApp:
             )
             return
         try:
-            preprocessing = self._current_preprocessing_config(enabled=True)
-            if preprocessing.method == "none":
-                raise ValueError("choose a preprocessing method for the ON state")
+            preprocessing_mode = self._current_preprocessing_mode()
+            preprocessing = (
+                self._current_preprocessing_config(enabled=True)
+                if preprocessing_mode == "manual"
+                else PreprocessingConfig()
+            )
+            if (
+                preprocessing_mode == "manual"
+                and (not preprocessing.enabled or preprocessing.method == "none")
+            ):
+                raise ValueError("choose a method in MANUAL mode")
         except (TypeError, ValueError) as error:
             self.status_var.set(f"Invalid preprocessing settings: {error}")
             messagebox.showerror(
@@ -1987,13 +2155,26 @@ class ImageEdgeDetectionApp:
             )
             return
         output_directory = self._next_experiment_output_directory()
-        run_count = 36 * len(build_experiment_plan()) * 2
+        state_count = 1 if preprocessing_mode == "off" else 2
+        run_count = 36 * len(build_experiment_plan()) * state_count
+        preprocessing_description = (
+            self._preprocessing_description(preprocessing, preprocessing_mode)
+        )
         if not messagebox.askyesno(
             "Run dataset experiments?",
             "This runs every filter configuration over the 36-image dataset "
-            "with preprocessing OFF and ON "
-            f"({self._preprocessing_description(preprocessing)}), for "
-            f"{run_count} total runs. Existing experiment results will not be "
+            f"in {preprocessing_mode.upper()} mode"
+            + (
+                f" ({preprocessing_description})"
+                if preprocessing_mode != "automatic"
+                else " using a per-image heuristic recommendation"
+            )
+            + (
+                " plus an OFF baseline"
+                if state_count == 2
+                else ""
+            )
+            + f", for {run_count} total runs. Existing experiment results will not be "
             "overwritten.\n\n"
             f"New results will be saved in:\n{output_directory}\n\nContinue?",
             parent=self.root,
@@ -2015,12 +2196,12 @@ class ImageEdgeDetectionApp:
         self.experiment_progress.start()
         self.status_var.set(
             f"Running dataset experiments · {self.snapshot.total_images} images · "
-            f"{run_count} runs · preprocessing OFF/ON…"
+            f"{run_count} runs · {preprocessing_mode.upper()}…"
         )
         self._update_action_states()
         Thread(
             target=self._run_experiments_in_background,
-            args=(output_directory, preprocessing),
+            args=(output_directory, preprocessing, preprocessing_mode),
             daemon=True,
         ).start()
 
@@ -2028,12 +2209,19 @@ class ImageEdgeDetectionApp:
         self,
         output_directory: Path,
         preprocessing: PreprocessingConfig,
+        preprocessing_mode: PreprocessingMode,
     ) -> None:
         try:
-            report = run_all_experiments(
-                output_dir=output_directory,
-                preprocessing_configs=(PreprocessingConfig(), preprocessing),
-            )
+            if preprocessing_mode == "manual":
+                report = run_all_experiments(
+                    output_dir=output_directory,
+                    preprocessing_configs=(PreprocessingConfig(), preprocessing),
+                )
+            else:
+                report = run_all_experiments(
+                    output_dir=output_directory,
+                    preprocessing_mode=preprocessing_mode,
+                )
         except Exception as error:
             LOGGER.exception("Dataset experiment run failed")
             self.root.after(
@@ -2087,7 +2275,8 @@ class ImageEdgeDetectionApp:
         self.order_text.set("2")
         self.cutoff_slider.set(self.cutoff_radius)
         self.order_slider.set(self.butterworth_order)
-        self.preprocessing_enabled_var.set(False)
+        self.preprocessing_mode_var.set("OFF")
+        self._update_preprocessing_control_state()
         self.preprocessing_method_var.set("None")
         self._rebuild_preprocessing_parameter_entries("none")
         self.selected_image_path = None

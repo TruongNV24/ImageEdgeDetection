@@ -6,7 +6,7 @@ from PIL import Image
 
 from algorithms.butterworth import process_butterworth as run_butterworth
 from algorithms.gaussian import process_gaussian as run_gaussian
-from algorithms.preprocessing import make_preprocessing_config
+from algorithms.preprocessing import PreprocessingConfig, make_preprocessing_config
 from ui import processing
 from ui.processing import compare_preprocessing, process_image
 
@@ -281,3 +281,91 @@ def test_preprocessing_comparison_requires_an_enabled_method() -> None:
             2,
             make_preprocessing_config(False, "median"),
         )
+
+
+def test_off_mode_matches_the_previous_mandatory_preparation_path() -> None:
+    image = _sample_image()
+
+    previous_default = process_image(
+        image,
+        "sample.png",
+        "external",
+        "Gaussian",
+        60,
+    )
+    explicit_off = process_image(
+        image,
+        "sample.png",
+        "external",
+        "Gaussian",
+        60,
+        preprocessing_mode="off",
+    )
+
+    np.testing.assert_array_equal(
+        explicit_off.original_grayscale_image,
+        previous_default.original_grayscale_image,
+    )
+    np.testing.assert_array_equal(
+        explicit_off.preprocessed_grayscale_image,
+        previous_default.preprocessed_grayscale_image,
+    )
+    np.testing.assert_array_equal(
+        explicit_off.algorithm_results[0].postprocessed.raw_response,
+        previous_default.algorithm_results[0].postprocessed.raw_response,
+    )
+    assert explicit_off.preprocessing_selection.mode == "off"
+    assert explicit_off.preprocessing_config.enabled is False
+
+
+def test_automatic_mode_applies_recommendation_to_the_real_processing_input() -> None:
+    dark_image = Image.new("L", (48, 36), color=45)
+
+    output = process_image(
+        dark_image,
+        "dark.png",
+        "low_light",
+        "Compare",
+        60,
+        preprocessing_mode="automatic",
+    )
+
+    assert output.preprocessing_selection.mode == "automatic"
+    assert output.preprocessing_selection.recommendation.method == "gamma"
+    assert output.preprocessing_config.method == "gamma"
+    assert dict(output.preprocessing_config.parameters) == {"gamma": 0.7}
+    assert not np.array_equal(
+        output.original_grayscale_image,
+        output.preprocessed_grayscale_image,
+    )
+    assert [result.algorithm for result in output.algorithm_results] == [
+        "Gaussian",
+        "Butterworth",
+    ]
+
+
+def test_automatic_preprocessing_comparison_records_recommendation_and_actual_mode() -> None:
+    dark_image = Image.new("L", (48, 36), color=45)
+
+    output = compare_preprocessing(
+        dark_image,
+        "dark.png",
+        "low_light",
+        "Gaussian",
+        60,
+        2,
+        PreprocessingConfig(),
+        preprocessing_mode="automatic",
+    )
+
+    assert output.without_preprocessing.preprocessing_selection.mode == "off"
+    assert output.without_preprocessing.preprocessing_config.enabled is False
+    assert output.with_preprocessing.preprocessing_selection.mode == "automatic"
+    assert (
+        output.with_preprocessing.preprocessing_selection.recommendation.method
+        == "gamma"
+    )
+    np.testing.assert_array_equal(
+        output.without_preprocessing.original_grayscale_image,
+        output.with_preprocessing.original_grayscale_image,
+    )

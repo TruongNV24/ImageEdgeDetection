@@ -193,3 +193,39 @@ def test_csv_export_requires_explicit_overwrite_confirmation(
         )
 
     assert path.read_bytes() == original_bytes
+
+
+def test_automatic_exports_record_detection_and_applied_configuration(
+    tmp_path,
+) -> None:
+    image = Image.fromarray(np.full((31, 47), 45, dtype=np.uint8))
+    result = process_image(
+        image,
+        "dark.png",
+        "low_light",
+        "Compare",
+        60,
+        preprocessing_mode="automatic",
+    )
+
+    image_paths = save_processing_images(result, "dark.png", tmp_path)
+    csv_path = export_processing_csv(
+        result,
+        "dark.png",
+        tmp_path / "automatic.csv",
+    )
+    with csv_path.open(newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+
+    assert len(image_paths) == 12
+    assert all("automatic" in path.parts for path in image_paths)
+    assert len(rows) == 2
+    assert all(row["preprocessing_mode"] == "automatic" for row in rows)
+    assert all(row["preprocessing_method"] == "gamma" for row in rows)
+    assert all(row["preprocessing_recommended_method"] == "gamma" for row in rows)
+    assert all(row["preprocessing_parameters"] == '{"gamma":0.7}' for row in rows)
+    assert all(
+        "underexposed" in json.loads(row["preprocessing_detected_conditions"])
+        for row in rows
+    )
+    assert all(float(row["analysis_mean_brightness"]) == 45.0 for row in rows)

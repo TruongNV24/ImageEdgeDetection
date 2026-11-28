@@ -21,6 +21,15 @@ CSV_FIELDS: Final = (
     "preprocessing_enabled",
     "preprocessing_method",
     "preprocessing_parameters",
+    "preprocessing_mode",
+    "preprocessing_recommended_method",
+    "preprocessing_recommendation_explanation",
+    "preprocessing_detected_conditions",
+    "analysis_mean_brightness",
+    "analysis_contrast_standard_deviation",
+    "analysis_noise_estimate",
+    "analysis_salt_pepper_percent",
+    "analysis_edge_density_percent",
     "algorithm",
     "cutoff_radius_R",
     "actual_D0",
@@ -95,14 +104,19 @@ def _preprocessing_directory(
     destination: Path,
     image_filename: str,
     config: PreprocessingConfig,
+    mode: str,
 ) -> Path:
     stem = _safe_stem(image_filename)
     if not config.enabled:
+        if mode == "automatic":
+            return destination / "automatic" / "none" / stem
         return destination / "without_preprocessing" / stem
     parameter_slug = "_".join(
         f"{name}-{value:g}" if isinstance(value, float) else f"{name}-{value}"
         for name, value in config.parameters
     )
+    if mode == "automatic":
+        return destination / "automatic" / f"{config.method}_{parameter_slug}" / stem
     return (
         destination
         / "with_preprocessing"
@@ -139,6 +153,7 @@ def save_processing_images(
                 destination,
                 image_filename,
                 state.preprocessing_config,
+                state.preprocessing_selection.mode,
             ),
             _image_outputs(state, image_filename),
         )
@@ -192,6 +207,9 @@ def export_processing_csv(
     rows = []
     for state in _result_states(result):
         preprocessing = state.preprocessing_config
+        selection = state.preprocessing_selection
+        analysis = selection.analysis
+        recommendation = selection.recommendation
         rows.extend(
             {
                 "input_image_filename": image_filename,
@@ -202,6 +220,23 @@ def export_processing_csv(
                     sort_keys=True,
                     separators=(",", ":"),
                 ),
+                "preprocessing_mode": selection.mode,
+                "preprocessing_recommended_method": recommendation.method,
+                "preprocessing_recommendation_explanation": (
+                    recommendation.explanation
+                ),
+                "preprocessing_detected_conditions": json.dumps(
+                    analysis.conditions,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                "analysis_mean_brightness": analysis.mean_brightness,
+                "analysis_contrast_standard_deviation": (
+                    analysis.contrast_standard_deviation
+                ),
+                "analysis_noise_estimate": analysis.noise_estimate,
+                "analysis_salt_pepper_percent": analysis.salt_pepper_percent,
+                "analysis_edge_density_percent": analysis.edge_density_percent,
                 "algorithm": algorithm_result.algorithm,
                 "cutoff_radius_R": algorithm_result.radius,
                 "actual_D0": algorithm_result.actual_D0,

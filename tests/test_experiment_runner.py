@@ -270,3 +270,57 @@ def test_experiment_runner_records_and_groups_preprocessing_states(
     }
     assert any("without_preprocessing" in path.parts for path in report.comparison_images)
     assert any("with_preprocessing" in path.parts for path in report.comparison_images)
+
+
+def test_automatic_dataset_experiments_record_per_image_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = runner.ExperimentConfig(
+        "baseline",
+        "gaussian",
+        60,
+        runner.gaussian_d0_for_half_gain(60),
+        None,
+    )
+    images = tuple(
+        runner.DatasetImage(
+            tmp_path / category / "dark.png",
+            category,
+            np.full((16, 16), 45, dtype=np.uint8),
+            np.full((32, 32), 45, dtype=np.uint8),
+        )
+        for category in runner.CATEGORIES
+    )
+    monkeypatch.setattr(runner, "build_experiment_plan", lambda: (config,))
+    monkeypatch.setattr(runner, "load_preprocessed_dataset", lambda _path: images)
+    monkeypatch.setattr(
+        runner,
+        "process_gaussian",
+        lambda image, _d0: {"result_image": image.astype(np.float64)},
+    )
+
+    report = runner.run_all_experiments(
+        output_dir=tmp_path / "automatic-output",
+        preprocessing_mode="automatic",
+    )
+
+    assert report.run_count == 12
+    with report.results_csv.open(newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    assert Counter(row["preprocessing_mode"] for row in rows) == {
+        "off": 6,
+        "automatic": 6,
+    }
+    automatic_rows = [row for row in rows if row["preprocessing_mode"] == "automatic"]
+    assert all(row["preprocessing_method"] == "gamma" for row in automatic_rows)
+    assert all(
+        row["preprocessing_recommended_method"] == "gamma"
+        for row in automatic_rows
+    )
+    assert all(
+        row["preprocessing_parameters"] == '{"gamma":0.7}'
+        for row in automatic_rows
+    )
+    assert all("underexposed" in row["preprocessing_detected_conditions"] for row in automatic_rows)
+    assert any("automatic" in path.parts for path in report.comparison_images)

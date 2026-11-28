@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral, Real
 from time import perf_counter
 from typing import Literal
@@ -21,9 +21,12 @@ from algorithms.fourier import (
 from algorithms.gaussian import process_gaussian
 from algorithms.preprocessing import (
     PreprocessingConfig,
+    PreprocessingMode,
+    PreprocessingSelection,
     apply_preprocessing,
     normalize_preprocessing_config,
     resize_with_padding,
+    select_preprocessing,
     to_grayscale,
 )
 from run_experiments import (
@@ -69,6 +72,7 @@ class ImageProcessingResult:
     magnitude_spectrum: np.ndarray
     algorithm_results: tuple[AlgorithmProcessingResult, ...]
     preprocessing_config: PreprocessingConfig
+    preprocessing_selection: PreprocessingSelection
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,9 @@ def _validate_parameters(algorithm: str, radius: Real, order: int) -> float:
     return radius_value
 
 
-def _preprocess_image(image: Image.Image) -> tuple[np.ndarray, tuple[int, int]]:
+def _preprocess_image(
+    image: Image.Image,
+) -> tuple[np.ndarray, tuple[int, int], np.ndarray]:
     if not isinstance(image, Image.Image):
         raise TypeError("image must be a Pillow Image")
     if image.width <= 0 or image.height <= 0:
@@ -105,24 +111,47 @@ def _preprocess_image(image: Image.Image) -> tuple[np.ndarray, tuple[int, int]]:
     source_size = (image.width, image.height)
     rgb_image = np.asarray(image.convert("RGB"), dtype=np.uint8)
     bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+    source_grayscale = to_grayscale(bgr_image)
     resized_image = resize_with_padding(
         bgr_image,
         target_size=NORMALIZED_IMAGE_SIZE,
         interpolation=cv2.INTER_AREA,
     )
     grayscale_image = to_grayscale(resized_image)
-    return grayscale_image, source_size
+    return grayscale_image, source_size, source_grayscale
+
+
+def prepare_image_details(
+    image: Image.Image,
+    preprocessing: PreprocessingConfig | None = None,
+    *,
+    preprocessing_mode: PreprocessingMode | None = None,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int], PreprocessingSelection]:
+    """Return grayscale previews and the analyzed, resolved preprocessing choice."""
+    original_grayscale, source_size, source_grayscale = _preprocess_image(image)
+    config = normalize_preprocessing_config(preprocessing)
+    mode = preprocessing_mode or ("manual" if config.enabled else "off")
+    selection = select_preprocessing(source_grayscale, mode, config)
+    processed_grayscale = apply_preprocessing(
+        original_grayscale,
+        selection.applied_config,
+    )
+    return original_grayscale, processed_grayscale, source_size, selection
 
 
 def prepare_image_preview(
     image: Image.Image,
     preprocessing: PreprocessingConfig | None = None,
+    *,
+    preprocessing_mode: PreprocessingMode | None = None,
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int], PreprocessingConfig]:
-    """Return mandatory grayscale, optional-preprocessed grayscale, and metadata."""
-    original_grayscale, source_size = _preprocess_image(image)
-    config = normalize_preprocessing_config(preprocessing)
-    processed_grayscale = apply_preprocessing(original_grayscale, config)
-    return original_grayscale, processed_grayscale, source_size, config
+    """Backward-compatible preview API; the returned config is the applied choice."""
+    original, processed, source_size, selection = prepare_image_details(
+        image,
+        preprocessing,
+        preprocessing_mode=preprocessing_mode,
+    )
+    return original, processed, source_size, selection.applied_config
 
 
 def _run_algorithm(
@@ -206,8 +235,9 @@ def _process_prepared_image(
     algorithm: AlgorithmMode,
     radius: float,
     order: int,
-    preprocessing_config: PreprocessingConfig,
+    preprocessing_selection: PreprocessingSelection,
 ) -> ImageProcessingResult:
+    preprocessing_config = preprocessing_selection.applied_config
     shifted_spectrum = shift_frequency(fourier_transform(grayscale_image))
     magnitude_spectrum = calculate_magnitude_spectrum(shifted_spectrum)
 
@@ -238,6 +268,7 @@ def _process_prepared_image(
         magnitude_spectrum=magnitude_spectrum,
         algorithm_results=results,
         preprocessing_config=preprocessing_config,
+        preprocessing_selection=preprocessing_selection,
     )
 
 
@@ -256,6 +287,8 @@ def process_image(
     radius: Real,
     order: int = 2,
     preprocessing: PreprocessingConfig | None = None,
+    *,
+    preprocessing_mode: PreprocessingMode | None = None,
 ) -> ImageProcessingResult:
     """Process one Pillow image with the optional operation after mandatory preparation."""
     radius_value = _validate_parameters(algorithm, radius, order)
@@ -264,8 +297,12 @@ def process_image(
         original_grayscale_image,
         grayscale_image,
         source_size,
-        preprocessing_config,
-    ) = prepare_image_preview(image, preprocessing)
+        preprocessing_selection,
+    ) = prepare_image_details(
+        image,
+        preprocessing,
+        preprocessing_mode=preprocessing_mode,
+    )
     return _process_prepared_image(
         original_grayscale_image,
         grayscale_image,
@@ -275,7 +312,7 @@ def process_image(
         algorithm,
         radius_value,
         order,
-        preprocessing_config,
+        preprocessing_selection,
     )
 
 
@@ -287,19 +324,41 @@ def compare_preprocessing(
     radius: Real,
     order: int,
     preprocessing: PreprocessingConfig,
+    *,
+    preprocessing_mode: PreprocessingMode = "manual",
 ) -> PreprocessingComparisonResult:
     """Run OFF and ON against the same mandatory-prepared image and filter settings."""
     radius_value = _validate_parameters(algorithm, radius, order)
     _validate_image_metadata(filename, category)
-    preprocessing_config = normalize_preprocessing_config(preprocessing)
-    if not preprocessing_config.enabled or preprocessing_config.method == "none":
+    if preprocessing_mode == "off":
+        raise ValueError("preprocessing comparison requires MANUAL or AUTOMATIC mode")
+    if preprocessing_mode == "manual":
+        preprocessing_config = normalize_preprocessing_config(preprocessing)
+    else:
+        preprocessing_config = PreprocessingConfig()
+    if (
+        preprocessing_mode == "manual"
+        and (not preprocessing_config.enabled or preprocessing_config.method == "none")
+    ):
         raise ValueError("preprocessing comparison requires an enabled method")
 
-    original_grayscale_image, _, source_size, _ = prepare_image_preview(
-        image, PreprocessingConfig()
+    original_grayscale_image, source_size, source_grayscale = _preprocess_image(image)
+    selected = select_preprocessing(
+        source_grayscale,
+        preprocessing_mode,
+        preprocessing_config,
+    )
+    if not selected.applied_config.enabled:
+        raise ValueError(
+            "automatic recommendation did not select a preprocessing method"
+        )
+    off_selection = replace(
+        selected,
+        mode="off",
+        applied_config=PreprocessingConfig(),
     )
     unprocessed = original_grayscale_image
-    processed = apply_preprocessing(original_grayscale_image, preprocessing_config)
+    processed = apply_preprocessing(original_grayscale_image, selected.applied_config)
     off_result = _process_prepared_image(
         original_grayscale_image,
         unprocessed,
@@ -309,7 +368,7 @@ def compare_preprocessing(
         algorithm,
         radius_value,
         order,
-        PreprocessingConfig(),
+        off_selection,
     )
     on_result = _process_prepared_image(
         original_grayscale_image,
@@ -320,10 +379,10 @@ def compare_preprocessing(
         algorithm,
         radius_value,
         order,
-        preprocessing_config,
+        selected,
     )
     return PreprocessingComparisonResult(
         without_preprocessing=off_result,
         with_preprocessing=on_result,
-        preprocessing_config=preprocessing_config,
+        preprocessing_config=selected.applied_config,
     )
