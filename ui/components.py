@@ -7,8 +7,12 @@ from collections.abc import Sequence
 import customtkinter as ctk
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.patches import Patch
 from PIL import Image
+
+from ui.processing import AlgorithmProcessingResult
 
 BACKGROUND = "#111318"
 CARD = "#191c23"
@@ -17,6 +21,79 @@ TEXT = "#eef0f4"
 MUTED = "#858c99"
 ACCENT = "#66c4b8"
 BORDER = "#2a2e38"
+ALGORITHM_COLORS = {
+    "Gaussian": "#66c4b8",
+    "Butterworth": "#e6a76c",
+}
+
+
+def draw_metric_comparison(
+    figure: Figure,
+    results: Sequence[AlgorithmProcessingResult],
+) -> tuple[Axes, ...]:
+    """Render one bar per actual algorithm result in each metric chart."""
+    figure.clear()
+    if not results:
+        axes = figure.add_subplot(111)
+        axes.set_facecolor(CARD)
+        axes.text(
+            0.5,
+            0.5,
+            "Run processing to compare metrics.",
+            color=MUTED,
+            ha="center",
+            va="center",
+            transform=axes.transAxes,
+        )
+        axes.set_axis_off()
+        return (axes,)
+
+    chart_specs = (
+        ("Processing time", "Seconds", "processing_time_seconds"),
+        ("Edge density", "Percent (%)", "edge_density_percent"),
+        ("Mean absolute response", "Response intensity", "mean_absolute_response"),
+        (
+            "Response standard deviation",
+            "Response intensity",
+            "response_standard_deviation",
+        ),
+    )
+    axes_grid = figure.subplots(2, 2)
+    axes = tuple(axes_grid.flat)
+    for axis, (title, ylabel, attribute) in zip(axes, chart_specs):
+        axis.set_facecolor(CARD)
+        handles: list[Patch] = []
+        for result in results:
+            value = float(getattr(result, attribute))
+            color = ALGORITHM_COLORS[result.algorithm]
+            bars = axis.bar(
+                result.algorithm,
+                value,
+                color=color,
+                width=0.58,
+            )
+            handles.append(Patch(color=color, label=result.algorithm))
+            axis.annotate(
+                f"{value:.4g}",
+                (bars[0].get_x() + bars[0].get_width() / 2, value),
+                xytext=(0, 4),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                color=TEXT,
+                fontsize=8,
+            )
+        axis.set_title(title, color=TEXT, fontsize=11, loc="left")
+        axis.set_ylabel(ylabel, color=MUTED, fontsize=9)
+        axis.set_xlabel("Algorithm", color=MUTED, fontsize=9)
+        axis.tick_params(colors=MUTED, labelsize=8)
+        axis.grid(axis="y", color=BORDER, alpha=0.6, linewidth=0.7)
+        axis.set_axisbelow(True)
+        for spine in axis.spines.values():
+            spine.set_color(BORDER)
+        axis.legend(handles=handles, frameon=False, labelcolor=TEXT, fontsize=8)
+    figure.tight_layout(pad=2.0)
+    return axes
 
 
 class ImagePanel(ctk.CTkFrame):
@@ -142,4 +219,43 @@ class ImagePanel(ctk.CTkFrame):
                 axes.set_title(title, color=TEXT, fontsize=9, pad=5)
             self.axes = axes
         self.detail_label.configure(text=detail)
+        self.canvas.draw_idle()
+
+
+class ComparisonCharts(ctk.CTkFrame):
+    """Dark-themed charts for the statistics from the current processing run."""
+
+    def __init__(self, master: object) -> None:
+        super().__init__(
+            master,
+            fg_color=CARD,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=10,
+        )
+        self.grid_columnconfigure(0, weight=1)
+        self.figure = Figure(
+            figsize=(8.4, 5.2),
+            dpi=90,
+            facecolor=BACKGROUND,
+            layout="tight",
+        )
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        self.canvas_widget = self.canvas.get_tk_widget()
+        self.canvas_widget.configure(
+            background=BACKGROUND,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.canvas_widget.grid(row=0, column=0, sticky="ew", padx=8, pady=8)
+        self.show_empty_state()
+
+    def show_empty_state(self) -> None:
+        draw_metric_comparison(self.figure, ())
+        self.canvas.draw_idle()
+
+    def show_results(
+        self, results: Sequence[AlgorithmProcessingResult]
+    ) -> None:
+        draw_metric_comparison(self.figure, results)
         self.canvas.draw_idle()

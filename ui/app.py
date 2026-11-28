@@ -4,17 +4,29 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import datetime
 from pathlib import Path
 from threading import Thread
-from tkinter import StringVar, filedialog
+from tkinter import StringVar, filedialog, messagebox
 from typing import cast
 
 import customtkinter as ctk
 import cv2
 from PIL import Image, ImageOps
 
-from ui.components import ACCENT, BACKGROUND, BORDER, CARD, MUTED, TEXT, ImagePanel
+from run_experiments import DEFAULT_OUTPUT_DIR, ExperimentReport, run_all_experiments
+from ui.components import (
+    ACCENT,
+    BACKGROUND,
+    BORDER,
+    CARD,
+    MUTED,
+    TEXT,
+    ComparisonCharts,
+    ImagePanel,
+)
 from ui.dataset import CATEGORIES, DatasetSnapshot, discover_dataset, load_rgb_image
+from ui.exports import export_processing_csv, save_processing_images
 from ui.processing import (
     AlgorithmMode,
     ImageProcessingResult,
@@ -60,8 +72,11 @@ class ImageEdgeDetectionApp:
         self.comparison_panels: dict[str, ImagePanel] = {}
         self.statistics_values: dict[str, dict[str, ctk.CTkLabel]] = {}
         self.statistics_notes: dict[str, dict[str, ctk.CTkLabel]] = {}
+        self.comparison_charts: ComparisonCharts | None = None
         self._run_sequence = 0
         self._active_run_id: int | None = None
+        self._experiment_running = False
+        self._export_in_progress = False
         self.status_var = StringVar(value="Choose a dataset image or open a file.")
         self.cutoff_text = StringVar(value="60")
         self.order_text = StringVar(value="2")
@@ -69,6 +84,7 @@ class ImageEdgeDetectionApp:
         self._build_sidebar()
         self._build_content()
         self._show_page("processing")
+        self._update_action_states()
 
     def _build_sidebar(self) -> None:
         sidebar = ctk.CTkFrame(
@@ -317,7 +333,7 @@ class ImageEdgeDetectionApp:
             command=self._run_processing,
         )
         self.run_button.grid(row=18, column=0, sticky="ew", padx=16, pady=(4, 8))
-        ctk.CTkButton(
+        self.reset_button = ctk.CTkButton(
             sidebar,
             text="Reset",
             height=34,
@@ -327,7 +343,8 @@ class ImageEdgeDetectionApp:
             border_width=1,
             text_color="#bdc2cc",
             command=self._reset,
-        ).grid(row=19, column=0, sticky="ew", padx=16, pady=(0, 14))
+        )
+        self.reset_button.grid(row=19, column=0, sticky="ew", padx=16, pady=(0, 14))
         ctk.CTkLabel(
             sidebar,
             text="FREQUENCY-DOMAIN PROCESSING",
@@ -371,6 +388,49 @@ class ImageEdgeDetectionApp:
             font=ctk.CTkFont(size=10, weight="bold"),
         )
         self.stage_badge.grid(row=0, column=1, rowspan=2, sticky="e")
+        action_bar = ctk.CTkFrame(header, fg_color="transparent")
+        action_bar.grid(row=2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        self.save_results_button = ctk.CTkButton(
+            action_bar,
+            text="Save Results · PNG",
+            width=145,
+            height=32,
+            fg_color="#232731",
+            hover_color="#2b303b",
+            border_color=BORDER,
+            border_width=1,
+            text_color=TEXT,
+            command=self._save_results,
+            state="disabled",
+        )
+        self.save_results_button.pack(side="left", padx=(0, 8))
+        self.export_csv_button = ctk.CTkButton(
+            action_bar,
+            text="Export Statistics · CSV",
+            width=175,
+            height=32,
+            fg_color="#232731",
+            hover_color="#2b303b",
+            border_color=BORDER,
+            border_width=1,
+            text_color=TEXT,
+            command=self._export_csv,
+            state="disabled",
+        )
+        self.export_csv_button.pack(side="left", padx=(0, 8))
+        self.run_experiments_button = ctk.CTkButton(
+            action_bar,
+            text="Run Dataset Experiments",
+            width=190,
+            height=32,
+            fg_color="#232731",
+            hover_color="#2b303b",
+            border_color=BORDER,
+            border_width=1,
+            text_color=TEXT,
+            command=self._run_dataset_experiments,
+        )
+        self.run_experiments_button.pack(side="left")
 
         self.page_container = ctk.CTkScrollableFrame(
             content,
@@ -396,12 +456,22 @@ class ImageEdgeDetectionApp:
             font=ctk.CTkFont(size=11),
             anchor="w",
         ).grid(row=0, column=0, sticky="ew", padx=22, pady=8)
+        self.experiment_progress = ctk.CTkProgressBar(
+            status_bar,
+            width=140,
+            height=8,
+            mode="indeterminate",
+            progress_color=ACCENT,
+            fg_color="#2b303b",
+        )
+        self.experiment_progress.grid(row=0, column=1, padx=14)
+        self.experiment_progress.grid_remove()
         ctk.CTkLabel(
             status_bar,
             text="LOCAL FREQUENCY-DOMAIN PROCESSING",
             text_color="#818896",
             font=ctk.CTkFont(size=9, weight="bold"),
-        ).grid(row=0, column=1, sticky="e", padx=22)
+        ).grid(row=0, column=2, sticky="e", padx=22)
 
     def _show_page(self, page: str) -> None:
         self.current_page = page
@@ -412,6 +482,7 @@ class ImageEdgeDetectionApp:
         self.comparison_panels.clear()
         self.statistics_values.clear()
         self.statistics_notes.clear()
+        self.comparison_charts = None
 
         dataset_selected = page == "dataset"
         self.dataset_nav.configure(
@@ -704,6 +775,26 @@ class ImageEdgeDetectionApp:
                 panel.show_image(self.selected_image, detail)
 
         self._build_statistics(frame, row=6)
+        ctk.CTkLabel(
+            frame,
+            text=(
+                "METRIC COMPARISON"
+                if self.selected_algorithm == "Compare"
+                else "PROCESSING METRICS"
+            ),
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=9, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
+        self.comparison_charts = ComparisonCharts(frame)
+        self.comparison_charts.grid(
+            row=10,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            padx=4,
+            pady=(0, 10),
+        )
         if self.processing_output is not None:
             self._render_processing_output(self.processing_output)
 
@@ -828,6 +919,8 @@ class ImageEdgeDetectionApp:
         self.selected_algorithm = cast(AlgorithmMode, algorithm)
         self._update_order_control_state()
         self._invalidate_results()
+        if self.current_page == "processing":
+            self._show_page("processing")
         self.status_var.set("Algorithm changed. Run processing to refresh results.")
 
     def _update_order_control_state(self) -> None:
@@ -890,6 +983,8 @@ class ImageEdgeDetectionApp:
             self.status_var.set("Butterworth order changed. Run processing to refresh results.")
 
     def _run_processing(self) -> None:
+        if self._experiment_running or self._export_in_progress:
+            return
         if self.selected_image is None or self.selected_image_path is None:
             self.status_var.set("Choose a dataset or external image before processing.")
             return
@@ -916,6 +1011,7 @@ class ImageEdgeDetectionApp:
         self.run_button.configure(state="disabled", text="Processing…")
         self.status_var.set(f"Processing {algorithm} · please wait…")
         self._clear_processing_display()
+        self._update_action_states()
         Thread(
             target=self._process_in_background,
             args=(run_id, image, filename, category, algorithm, radius, order),
@@ -954,6 +1050,7 @@ class ImageEdgeDetectionApp:
         self.run_button.configure(state="normal", text="Run processing")
         self.status_var.set(f"Processing failed: {error}")
         self._clear_processing_display()
+        self._update_action_states()
 
     def _processing_succeeded(
         self, run_id: int, output: ImageProcessingResult
@@ -968,6 +1065,7 @@ class ImageEdgeDetectionApp:
             f"Completed {output.algorithm_mode} processing · "
             f"{len(output.algorithm_results)} result(s)"
         )
+        self._update_action_states()
 
     def _invalidate_results(self) -> None:
         self._run_sequence += 1
@@ -976,8 +1074,11 @@ class ImageEdgeDetectionApp:
             self._active_run_id = None
             self.run_button.configure(state="normal", text="Run processing")
         self._clear_processing_display()
+        self._update_action_states()
 
     def _clear_processing_display(self) -> None:
+        if self.comparison_charts is not None:
+            self.comparison_charts.show_empty_state()
         for key, panel in self.result_panels.items():
             if key == "original" and self.selected_image is not None:
                 detail = ""
@@ -1017,6 +1118,8 @@ class ImageEdgeDetectionApp:
             detail=f"{filename} · {width} × {height} px",
         )
         self.result_panels["magnitude"].show_array(output.magnitude_spectrum)
+        if self.comparison_charts is not None:
+            self.comparison_charts.show_results(output.algorithm_results)
 
         result_by_algorithm = {
             result.algorithm: result for result in output.algorithm_results
@@ -1103,6 +1206,252 @@ class ImageEdgeDetectionApp:
                     values[key].configure(text=value)
                     notes[key].configure(text=unit)
 
+    def _update_action_states(self) -> None:
+        busy = (
+            self._active_run_id is not None
+            or self._experiment_running
+            or self._export_in_progress
+        )
+        self.run_button.configure(
+            state=(
+                "normal"
+                if self.selected_image is not None
+                and not self._experiment_running
+                and not self._export_in_progress
+                and self._active_run_id is None
+                else "disabled"
+            )
+        )
+        export_state = (
+            "normal" if self.processing_output is not None and not busy else "disabled"
+        )
+        self.save_results_button.configure(state=export_state)
+        self.export_csv_button.configure(state=export_state)
+        self.run_experiments_button.configure(
+            state="disabled" if busy else "normal"
+        )
+        self.reset_button.configure(
+            state="disabled"
+            if self._experiment_running or self._export_in_progress
+            else "normal"
+        )
+
+    def _save_results(self) -> None:
+        result = self.processing_output
+        image_path = self.selected_image_path
+        if (
+            result is None
+            or image_path is None
+            or self._active_run_id is not None
+            or self._experiment_running
+            or self._export_in_progress
+        ):
+            return
+
+        self._export_in_progress = True
+        self._update_action_states()
+        try:
+            output_directory = filedialog.askdirectory(
+                parent=self.root,
+                title="Choose a folder for PNG results",
+                mustexist=True,
+            )
+            if not output_directory:
+                return
+            try:
+                paths = save_processing_images(
+                    result,
+                    image_path.name,
+                    output_directory,
+                )
+            except FileExistsError as error:
+                if not messagebox.askyesno(
+                    "Replace existing PNG files?",
+                    f"{error}\n\nReplace these files?",
+                    parent=self.root,
+                ):
+                    self.status_var.set("PNG export cancelled; existing files were kept.")
+                    return
+                paths = save_processing_images(
+                    result,
+                    image_path.name,
+                    output_directory,
+                    overwrite=True,
+                )
+            self.status_var.set(f"Saved {len(paths)} PNG result images.")
+            messagebox.showinfo(
+                "PNG export complete",
+                f"Saved {len(paths)} images to:\n{output_directory}",
+                parent=self.root,
+            )
+        except (OSError, TypeError, ValueError) as error:
+            LOGGER.exception("Could not save processing images")
+            self.status_var.set(f"PNG export failed: {error}")
+            messagebox.showerror(
+                "PNG export failed",
+                str(error),
+                parent=self.root,
+            )
+        finally:
+            self._export_in_progress = False
+            self._update_action_states()
+
+    def _export_csv(self) -> None:
+        result = self.processing_output
+        image_path = self.selected_image_path
+        if (
+            result is None
+            or image_path is None
+            or self._active_run_id is not None
+            or self._experiment_running
+            or self._export_in_progress
+        ):
+            return
+
+        self._export_in_progress = True
+        self._update_action_states()
+        try:
+            suggested_name = f"{image_path.stem}_processing_results.csv"
+            output_path = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="Export processing statistics",
+                initialfile=suggested_name,
+                defaultextension=".csv",
+                filetypes=(("CSV files", "*.csv"),),
+                confirmoverwrite=False,
+            )
+            if not output_path:
+                return
+            destination = Path(output_path)
+            overwrite = False
+            if destination.exists():
+                overwrite = messagebox.askyesno(
+                    "Replace existing CSV?",
+                    f"{destination.name} already exists. Replace it?",
+                    parent=self.root,
+                )
+                if not overwrite:
+                    self.status_var.set("CSV export cancelled; existing file was kept.")
+                    return
+            saved_path = export_processing_csv(
+                result,
+                image_path.name,
+                destination,
+                overwrite=overwrite,
+            )
+            self.status_var.set(f"Exported statistics to {saved_path.name}.")
+            messagebox.showinfo(
+                "CSV export complete",
+                f"Statistics exported to:\n{saved_path}",
+                parent=self.root,
+            )
+        except (OSError, TypeError, ValueError) as error:
+            LOGGER.exception("Could not export processing statistics")
+            self.status_var.set(f"CSV export failed: {error}")
+            messagebox.showerror(
+                "CSV export failed",
+                str(error),
+                parent=self.root,
+            )
+        finally:
+            self._export_in_progress = False
+            self._update_action_states()
+
+    @staticmethod
+    def _next_experiment_output_directory() -> Path:
+        base_directory = DEFAULT_OUTPUT_DIR / "gui_runs"
+        run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
+        destination = base_directory / run_name
+        suffix = 1
+        while destination.exists():
+            destination = base_directory / f"{run_name}_{suffix}"
+            suffix += 1
+        return destination
+
+    def _run_dataset_experiments(self) -> None:
+        if (
+            self._active_run_id is not None
+            or self._experiment_running
+            or self._export_in_progress
+        ):
+            return
+        output_directory = self._next_experiment_output_directory()
+        if not messagebox.askyesno(
+            "Run dataset experiments?",
+            "This runs all 468 experiment configurations over the 36-image "
+            "dataset. Existing experiment results will not be overwritten.\n\n"
+            f"New results will be saved in:\n{output_directory}\n\nContinue?",
+            parent=self.root,
+        ):
+            return
+        try:
+            output_directory.mkdir(parents=True, exist_ok=False)
+        except OSError as error:
+            self.status_var.set(f"Could not reserve experiment output folder: {error}")
+            messagebox.showerror(
+                "Could not start experiments",
+                str(error),
+                parent=self.root,
+            )
+            return
+
+        self._experiment_running = True
+        self.experiment_progress.grid()
+        self.experiment_progress.start()
+        self.status_var.set(
+            "Running dataset experiments · 36 images · 468 configurations…"
+        )
+        self._update_action_states()
+        Thread(
+            target=self._run_experiments_in_background,
+            args=(output_directory,),
+            daemon=True,
+        ).start()
+
+    def _run_experiments_in_background(self, output_directory: Path) -> None:
+        try:
+            report = run_all_experiments(output_dir=output_directory)
+        except Exception as error:
+            LOGGER.exception("Dataset experiment run failed")
+            self.root.after(
+                0,
+                self._experiments_failed,
+                error,
+                output_directory,
+            )
+            return
+        self.root.after(0, self._experiments_succeeded, report)
+
+    def _finish_experiments(self) -> None:
+        self.experiment_progress.stop()
+        self.experiment_progress.grid_remove()
+        self._experiment_running = False
+        self._update_action_states()
+
+    def _experiments_failed(
+        self, error: Exception, output_directory: Path
+    ) -> None:
+        self._finish_experiments()
+        self.status_var.set(f"Dataset experiments failed: {error}")
+        messagebox.showerror(
+            "Dataset experiments failed",
+            f"{error}\n\nAny partial outputs remain in:\n{output_directory}",
+            parent=self.root,
+        )
+
+    def _experiments_succeeded(self, report: ExperimentReport) -> None:
+        self._finish_experiments()
+        self.status_var.set(
+            f"Dataset experiments complete · {report.image_count} images · "
+            f"{report.run_count} runs"
+        )
+        messagebox.showinfo(
+            "Dataset experiments complete",
+            f"Processed {report.image_count} images in {report.run_count} runs.\n\n"
+            f"Metrics:\n{report.results_csv}\n\nSummary:\n{report.summary_csv}",
+            parent=self.root,
+        )
+
     def _reset(self) -> None:
         self._invalidate_results()
         self.selected_algorithm = "Gaussian"
@@ -1116,6 +1465,7 @@ class ImageEdgeDetectionApp:
         self.order_slider.set(self.butterworth_order)
         self.selected_image_path = None
         self.selected_image = None
+        self._update_action_states()
         self.status_var.set("Parameters and selected image reset.")
         if self.current_page == "dataset":
             self._show_page("dataset")

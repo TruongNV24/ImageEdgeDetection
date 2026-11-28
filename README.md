@@ -114,7 +114,11 @@ python main.py
 Giao diện hỗ trợ duyệt ảnh trong dataset, chọn ảnh ngoài, xử lý Gaussian,
 Butterworth hoặc so sánh cả hai, và xem phổ tần số, đáp ứng, ảnh biên Otsu cùng
 các thống kê cho từng thuật toán. Tham số `R` dùng ánh xạ nửa-gain như trình
-chạy thực nghiệm; tham số `n` chỉ áp dụng cho Butterworth.
+chạy thực nghiệm; tham số `n` chỉ áp dụng cho Butterworth. Sau khi xử lý, dùng
+`Save Results · PNG` để lưu ảnh đầu ra, `Export Statistics · CSV` để xuất các
+chỉ số, hoặc `Run Dataset Experiments` để chạy 468 cấu hình trên 36 ảnh. Các
+lượt chạy từ GUI được lưu trong thư mục mới dưới
+`results/experiments/gui_runs/`, không ghi đè kết quả thực nghiệm hiện có.
 
 ## Các giai đoạn phát triển
 

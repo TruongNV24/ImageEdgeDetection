@@ -96,6 +96,18 @@ def test_compare_processes_the_same_preprocessed_array_with_both_algorithms(
     ]
     assert len(image_inputs) == 2
     assert image_inputs[0] is image_inputs[1] is output.grayscale_image
+    for result in output.algorithm_results:
+        raw_response = result.postprocessed.raw_response
+        edge_map = result.postprocessed.edge_map
+        assert result.edge_density_percent == pytest.approx(
+            np.count_nonzero(edge_map) * 100.0 / edge_map.size
+        )
+        assert result.mean_absolute_response == pytest.approx(
+            np.mean(np.abs(raw_response))
+        )
+        assert result.response_standard_deviation == pytest.approx(
+            np.std(raw_response)
+        )
 
 
 @pytest.mark.parametrize("algorithm", ["Gaussian", "Butterworth"])
