@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import run_experiments as runner
+from algorithms.preprocessing import PreprocessingConfig, make_preprocessing_config
 
 
 def _create_dataset(root: Path) -> tuple[Path, ...]:
@@ -218,3 +219,54 @@ def test_unreadable_image_fails_before_creating_experiment_outputs(
     with pytest.raises(OSError, match="could not read or decode"):
         runner.run_all_experiments(dataset_dir, output_dir)
     assert not output_dir.exists()
+
+
+def test_experiment_runner_records_and_groups_preprocessing_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = make_preprocessing_config(True, "gamma", {"gamma": 2.0})
+    plan = (runner.ExperimentConfig("baseline", "gaussian", 60, 50.97, None),)
+    images = tuple(
+        runner.DatasetImage(
+            tmp_path / category / "representative.png",
+            category,
+            np.tile(np.arange(12, dtype=np.uint8), (8, 1)) + index,
+        )
+        for index, category in enumerate(runner.CATEGORIES)
+    )
+    monkeypatch.setattr(runner, "build_experiment_plan", lambda: plan)
+    monkeypatch.setattr(runner, "load_preprocessed_dataset", lambda _path: images)
+    monkeypatch.setattr(
+        runner,
+        "process_gaussian",
+        lambda image, _d0: {"result_image": image.astype(np.float64)},
+    )
+
+    report = runner.run_all_experiments(
+        output_dir=tmp_path / "output",
+        preprocessing_configs=(PreprocessingConfig(), config),
+    )
+
+    assert report.image_count == 6
+    assert report.run_count == 12
+    assert len(report.comparison_images) == 36
+    with report.results_csv.open(newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    assert len(rows) == 12
+    assert Counter(row["preprocessing_enabled"] for row in rows) == {
+        "False": 6,
+        "True": 6,
+    }
+    on_row = next(row for row in rows if row["preprocessing_enabled"] == "True")
+    assert on_row["preprocessing_method"] == "gamma"
+    assert on_row["preprocessing_parameters"] == '{"gamma":2.0}'
+    with report.summary_csv.open(newline="", encoding="utf-8") as csv_file:
+        summaries = list(csv.DictReader(csv_file))
+    assert len(summaries) == 12
+    assert {row["preprocessing_enabled"] for row in summaries} == {
+        "False",
+        "True",
+    }
+    assert any("without_preprocessing" in path.parts for path in report.comparison_images)
+    assert any("with_preprocessing" in path.parts for path in report.comparison_images)

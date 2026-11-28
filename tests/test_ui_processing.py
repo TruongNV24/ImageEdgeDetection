@@ -6,8 +6,9 @@ from PIL import Image
 
 from algorithms.butterworth import process_butterworth as run_butterworth
 from algorithms.gaussian import process_gaussian as run_gaussian
+from algorithms.preprocessing import make_preprocessing_config
 from ui import processing
-from ui.processing import process_image
+from ui.processing import compare_preprocessing, process_image
 
 
 def _sample_image() -> Image.Image:
@@ -197,4 +198,86 @@ def test_non_pillow_input_is_rejected() -> None:
             "external",
             "Gaussian",
             60,
+        )
+
+
+def test_optional_preprocessing_is_applied_after_mandatory_grayscale() -> None:
+    config = make_preprocessing_config(True, "gamma", {"gamma": 0.6})
+
+    output = process_image(
+        _sample_image(),
+        "sample.png",
+        "external",
+        "Gaussian",
+        60,
+        preprocessing=config,
+    )
+
+    assert output.preprocessing_config == config
+    assert output.original_grayscale_image.shape == (512, 512)
+    assert output.preprocessed_grayscale_image.shape == (512, 512)
+    np.testing.assert_array_equal(output.grayscale_image, output.preprocessed_grayscale_image)
+    assert not np.array_equal(
+        output.original_grayscale_image,
+        output.preprocessed_grayscale_image,
+    )
+
+
+def test_preprocessing_comparison_uses_same_filter_parameters_for_off_and_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_inputs: list[np.ndarray] = []
+    original_gaussian = processing.process_gaussian
+    original_butterworth = processing.process_butterworth
+
+    def capture_gaussian(image: np.ndarray, cutoff: float):
+        captured_inputs.append(image)
+        return original_gaussian(image, cutoff)
+
+    def capture_butterworth(image: np.ndarray, cutoff: float, order: int):
+        captured_inputs.append(image)
+        return original_butterworth(image, cutoff, order)
+
+    monkeypatch.setattr(processing, "process_gaussian", capture_gaussian)
+    monkeypatch.setattr(processing, "process_butterworth", capture_butterworth)
+    config = make_preprocessing_config(True, "median", {"kernel_size": 5})
+
+    output = compare_preprocessing(
+        _sample_image(),
+        "sample.png",
+        "external",
+        "Compare",
+        48,
+        3,
+        config,
+    )
+
+    off = output.without_preprocessing
+    on = output.with_preprocessing
+    assert output.preprocessing_config == config
+    assert off.preprocessing_config.enabled is False
+    assert on.preprocessing_config == config
+    assert captured_inputs[0] is captured_inputs[1] is off.grayscale_image
+    assert captured_inputs[2] is captured_inputs[3] is on.grayscale_image
+    assert off.grayscale_image is off.original_grayscale_image
+    assert on.grayscale_image is on.preprocessed_grayscale_image
+    assert [
+        (result.algorithm, result.radius, result.actual_D0, result.order_n)
+        for result in off.algorithm_results
+    ] == [
+        (result.algorithm, result.radius, result.actual_D0, result.order_n)
+        for result in on.algorithm_results
+    ]
+
+
+def test_preprocessing_comparison_requires_an_enabled_method() -> None:
+    with pytest.raises(ValueError, match="requires an enabled method"):
+        compare_preprocessing(
+            _sample_image(),
+            "sample.png",
+            "external",
+            "Gaussian",
+            60,
+            2,
+            make_preprocessing_config(False, "median"),
         )

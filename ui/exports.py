@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeAlias
 
 import numpy as np
 from PIL import Image
 
-from ui.processing import ImageProcessingResult
+from algorithms.preprocessing import PreprocessingConfig
+from ui.processing import ImageProcessingResult, PreprocessingComparisonResult
+
+ProcessingOutput: TypeAlias = ImageProcessingResult | PreprocessingComparisonResult
 
 CSV_FIELDS: Final = (
     "input_image_filename",
+    "preprocessing_enabled",
+    "preprocessing_method",
+    "preprocessing_parameters",
     "algorithm",
     "cutoff_radius_R",
     "actual_D0",
@@ -63,7 +70,12 @@ def _image_outputs(
     outputs: dict[str, np.ndarray] = {}
     for algorithm_result in result.algorithm_results:
         prefix = f"{stem}_{algorithm_result.algorithm.lower()}"
-        outputs[f"{prefix}_original_grayscale.png"] = result.grayscale_image
+        outputs[f"{prefix}_original_grayscale.png"] = (
+            result.original_grayscale_image
+        )
+        outputs[f"{prefix}_preprocessed_grayscale.png"] = (
+            result.preprocessed_grayscale_image
+        )
         outputs[f"{prefix}_fourier_magnitude_spectrum.png"] = _normalize_spectrum(
             result.magnitude_spectrum
         )
@@ -79,8 +91,36 @@ def _image_outputs(
     return outputs
 
 
+def _preprocessing_directory(
+    destination: Path,
+    image_filename: str,
+    config: PreprocessingConfig,
+) -> Path:
+    stem = _safe_stem(image_filename)
+    if not config.enabled:
+        return destination / "without_preprocessing" / stem
+    parameter_slug = "_".join(
+        f"{name}-{value:g}" if isinstance(value, float) else f"{name}-{value}"
+        for name, value in config.parameters
+    )
+    return (
+        destination
+        / "with_preprocessing"
+        / f"{config.method}_{parameter_slug}"
+        / stem
+    )
+
+
+def _result_states(
+    result: ProcessingOutput,
+) -> tuple[ImageProcessingResult, ...]:
+    if isinstance(result, PreprocessingComparisonResult):
+        return (result.without_preprocessing, result.with_preprocessing)
+    return (result,)
+
+
 def save_processing_images(
-    result: ImageProcessingResult,
+    result: ProcessingOutput,
     image_filename: str,
     output_directory: str | Path,
     *,
@@ -93,25 +133,42 @@ def save_processing_images(
     if not isinstance(overwrite, bool):
         raise TypeError("overwrite must be a bool")
 
-    outputs = _image_outputs(result, image_filename)
-    paths = tuple(destination / name for name in outputs)
+    state_outputs = tuple(
+        (
+            _preprocessing_directory(
+                destination,
+                image_filename,
+                state.preprocessing_config,
+            ),
+            _image_outputs(state, image_filename),
+        )
+        for state in _result_states(result)
+    )
+    paths = tuple(
+        directory / name
+        for directory, outputs in state_outputs
+        for name in outputs
+    )
     existing = tuple(path for path in paths if path.exists())
     if existing and not overwrite:
         raise FileExistsError(
             "output files already exist: "
-            + ", ".join(path.name for path in existing)
+            + ", ".join(str(path) for path in existing)
         )
 
-    for path, pixels in zip(paths, outputs.values()):
-        array = np.asarray(pixels)
-        if array.dtype != np.uint8 or array.ndim != 2:
-            raise ValueError(f"PNG output must be a 2D uint8 array: {path.name}")
-        Image.fromarray(np.ascontiguousarray(array)).save(path, format="PNG")
+    for directory, outputs in state_outputs:
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, pixels in outputs.items():
+            path = directory / name
+            array = np.asarray(pixels)
+            if array.dtype != np.uint8 or array.ndim != 2:
+                raise ValueError(f"PNG output must be a 2D uint8 array: {path.name}")
+            Image.fromarray(np.ascontiguousarray(array)).save(path, format="PNG")
     return paths
 
 
 def export_processing_csv(
-    result: ImageProcessingResult,
+    result: ProcessingOutput,
     image_filename: str,
     output_path: str | Path,
     *,
@@ -132,27 +189,37 @@ def export_processing_csv(
     if destination.exists() and not overwrite:
         raise FileExistsError(f"CSV file already exists: {destination.name}")
 
-    rows = [
-        {
-            "input_image_filename": image_filename,
-            "algorithm": algorithm_result.algorithm,
-            "cutoff_radius_R": algorithm_result.radius,
-            "actual_D0": algorithm_result.actual_D0,
-            "butterworth_order_n": (
-                ""
-                if algorithm_result.order_n is None
-                else algorithm_result.order_n
-            ),
-            "processing_time_seconds": algorithm_result.processing_time_seconds,
-            "edge_density_percent": algorithm_result.edge_density_percent,
-            "mean_absolute_response": algorithm_result.mean_absolute_response,
-            "response_standard_deviation": (
-                algorithm_result.response_standard_deviation
-            ),
-            "otsu_threshold": algorithm_result.postprocessed.otsu_threshold,
-        }
-        for algorithm_result in result.algorithm_results
-    ]
+    rows = []
+    for state in _result_states(result):
+        preprocessing = state.preprocessing_config
+        rows.extend(
+            {
+                "input_image_filename": image_filename,
+                "preprocessing_enabled": str(preprocessing.enabled).lower(),
+                "preprocessing_method": preprocessing.method,
+                "preprocessing_parameters": json.dumps(
+                    dict(preprocessing.parameters),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                "algorithm": algorithm_result.algorithm,
+                "cutoff_radius_R": algorithm_result.radius,
+                "actual_D0": algorithm_result.actual_D0,
+                "butterworth_order_n": (
+                    ""
+                    if algorithm_result.order_n is None
+                    else algorithm_result.order_n
+                ),
+                "processing_time_seconds": algorithm_result.processing_time_seconds,
+                "edge_density_percent": algorithm_result.edge_density_percent,
+                "mean_absolute_response": algorithm_result.mean_absolute_response,
+                "response_standard_deviation": (
+                    algorithm_result.response_standard_deviation
+                ),
+                "otsu_threshold": algorithm_result.postprocessed.otsu_threshold,
+            }
+            for algorithm_result in state.algorithm_results
+        )
     with destination.open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDS)
         writer.writeheader()

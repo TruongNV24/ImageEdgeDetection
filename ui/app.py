@@ -4,17 +4,28 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from threading import Thread
-from tkinter import StringVar, filedialog, messagebox
+from tkinter import BooleanVar, StringVar, filedialog, messagebox
 from typing import cast
 
 import customtkinter as ctk
 import cv2
+import numpy as np
 from PIL import Image, ImageOps
 
-from run_experiments import DEFAULT_OUTPUT_DIR, ExperimentReport, run_all_experiments
+from algorithms.preprocessing import (
+    PreprocessingConfig,
+    make_preprocessing_config,
+)
+from run_experiments import (
+    DEFAULT_OUTPUT_DIR,
+    ExperimentReport,
+    build_experiment_plan,
+    run_all_experiments,
+)
 from ui.components import (
     ACCENT,
     BACKGROUND,
@@ -28,14 +39,53 @@ from ui.components import (
 from ui.dataset import CATEGORIES, DatasetSnapshot, discover_dataset, load_rgb_image
 from ui.exports import export_processing_csv, save_processing_images
 from ui.processing import (
+    AlgorithmProcessingResult,
     AlgorithmMode,
     ImageProcessingResult,
+    PreprocessingComparisonResult,
+    compare_preprocessing,
+    prepare_image_preview,
     process_image,
 )
 
 PAGE_BACKGROUND = "#15181f"
 SELECTED = "#202d34"
 LOGGER = logging.getLogger(__name__)
+PREPROCESSING_METHOD_OPTIONS = (
+    ("None", "none"),
+    ("Median Blur", "median"),
+    ("Gaussian Blur (spatial)", "gaussian"),
+    ("Bilateral Filter", "bilateral"),
+    ("Brightness + Contrast", "brightness_contrast"),
+    ("Gamma Correction", "gamma"),
+    ("CLAHE", "clahe"),
+)
+PREPROCESSING_LABEL_TO_ID = dict(PREPROCESSING_METHOD_OPTIONS)
+PREPROCESSING_ID_TO_LABEL = {
+    method: label for label, method in PREPROCESSING_METHOD_OPTIONS
+}
+PREPROCESSING_PARAMETERS: dict[str, tuple[tuple[str, str, str, bool], ...]] = {
+    "median": (("kernel_size", "Kernel", "3", True),),
+    "gaussian": (
+        ("kernel_size", "Kernel", "5", True),
+        ("sigma", "Sigma", "0", False),
+    ),
+    "bilateral": (
+        ("diameter", "Diameter", "9", True),
+        ("sigma_color", "Sigma color", "75", False),
+        ("sigma_space", "Sigma space", "75", False),
+    ),
+    "brightness_contrast": (
+        ("brightness", "Brightness", "0", False),
+        ("contrast", "Contrast", "1", False),
+    ),
+    "gamma": (("gamma", "Gamma", "1", False),),
+    "clahe": (
+        ("clip_limit", "Clip limit", "2", False),
+        ("tile_grid_size", "Tile grid", "8", True),
+    ),
+}
+ProcessingOutput = ImageProcessingResult | PreprocessingComparisonResult
 SUPPORTED_FILE_TYPES = (
     ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
     ("All files", "*.*"),
@@ -62,16 +112,21 @@ class ImageEdgeDetectionApp:
         self.selected_image_path: Path | None = None
         self.selected_image: Image.Image | None = None
         self.selected_algorithm: AlgorithmMode = "Gaussian"
+        self.showing_preprocessing_comparison = False
         self.cutoff_radius = 60.0
         self.butterworth_order = 2
         self.thumbnail_cards: dict[Path, ctk.CTkFrame] = {}
         self.thumbnail_images: list[ctk.CTkImage] = []
         self.original_panel: ImagePanel | None = None
-        self.processing_output: ImageProcessingResult | None = None
+        self.processing_output: ProcessingOutput | None = None
         self.result_panels: dict[str, ImagePanel] = {}
         self.comparison_panels: dict[str, ImagePanel] = {}
         self.statistics_values: dict[str, dict[str, ctk.CTkLabel]] = {}
         self.statistics_notes: dict[str, dict[str, ctk.CTkLabel]] = {}
+        self.preprocessing_enabled_var = BooleanVar(value=False)
+        self.preprocessing_method_var = StringVar(value="None")
+        self.preprocessing_parameter_vars: dict[str, StringVar] = {}
+        self.preprocessing_parameter_entries: list[ctk.CTkEntry] = []
         self.comparison_charts: ComparisonCharts | None = None
         self._run_sequence = 0
         self._active_run_id: int | None = None
@@ -87,18 +142,19 @@ class ImageEdgeDetectionApp:
         self._update_action_states()
 
     def _build_sidebar(self) -> None:
-        sidebar = ctk.CTkFrame(
+        sidebar = ctk.CTkScrollableFrame(
             self.root,
             width=264,
+            height=940,
             fg_color="#161920",
             corner_radius=0,
             border_color=BORDER,
             border_width=0,
+            scrollbar_button_color="#333945",
+            scrollbar_button_hover_color="#49515f",
         )
         sidebar.grid(row=0, column=0, sticky="nsew")
-        sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(17, weight=1)
 
         brand = ctk.CTkFrame(sidebar, fg_color="transparent")
         brand.grid(row=0, column=0, sticky="ew", padx=22, pady=(27, 24))
@@ -319,9 +375,7 @@ class ImageEdgeDetectionApp:
         ).grid(row=16, column=0, sticky="ew", padx=18, pady=(3, 0))
         self._update_order_control_state()
 
-        ctk.CTkFrame(sidebar, fg_color="transparent").grid(
-            row=17, column=0, sticky="nsew"
-        )
+        self._build_preprocessing_controls(sidebar)
         self.run_button = ctk.CTkButton(
             sidebar,
             text="Run processing",
@@ -332,7 +386,7 @@ class ImageEdgeDetectionApp:
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._run_processing,
         )
-        self.run_button.grid(row=18, column=0, sticky="ew", padx=16, pady=(4, 8))
+        self.run_button.grid(row=23, column=0, sticky="ew", padx=16, pady=(10, 8))
         self.reset_button = ctk.CTkButton(
             sidebar,
             text="Reset",
@@ -344,13 +398,268 @@ class ImageEdgeDetectionApp:
             text_color="#bdc2cc",
             command=self._reset,
         )
-        self.reset_button.grid(row=19, column=0, sticky="ew", padx=16, pady=(0, 14))
+        self.reset_button.grid(row=24, column=0, sticky="ew", padx=16, pady=(0, 14))
         ctk.CTkLabel(
             sidebar,
             text="FREQUENCY-DOMAIN PROCESSING",
             text_color="#707784",
             font=ctk.CTkFont(size=9, weight="bold"),
-        ).grid(row=20, column=0, sticky="w", padx=20, pady=(0, 17))
+        ).grid(row=25, column=0, sticky="w", padx=20, pady=(0, 17))
+
+    def _build_preprocessing_controls(
+        self, sidebar: ctk.CTkScrollableFrame
+    ) -> None:
+        ctk.CTkFrame(sidebar, height=1, fg_color=BORDER).grid(
+            row=17, column=0, sticky="ew", padx=18, pady=(15, 13)
+        )
+        ctk.CTkLabel(
+            sidebar,
+            text="OPTIONAL PREPROCESSING",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=18, column=0, sticky="ew", padx=18, pady=(0, 7))
+        self.preprocessing_switch = ctk.CTkSwitch(
+            sidebar,
+            text="Enable for processing",
+            variable=self.preprocessing_enabled_var,
+            command=self._on_preprocessing_configuration_changed,
+            progress_color=ACCENT,
+            button_color=ACCENT,
+            button_hover_color="#7cdbcf",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=11),
+        )
+        self.preprocessing_switch.grid(
+            row=19, column=0, sticky="w", padx=18, pady=(0, 9)
+        )
+        self.preprocessing_method_menu = ctk.CTkOptionMenu(
+            sidebar,
+            values=[label for label, _ in PREPROCESSING_METHOD_OPTIONS],
+            variable=self.preprocessing_method_var,
+            command=self._on_preprocessing_method_change,
+            fg_color="#232731",
+            button_color="#303641",
+            button_hover_color="#3c4451",
+            dropdown_fg_color="#232731",
+            dropdown_hover_color="#303641",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=11),
+            height=32,
+        )
+        self.preprocessing_method_menu.grid(
+            row=20, column=0, sticky="ew", padx=16, pady=(0, 5)
+        )
+        self.preprocessing_parameters_frame = ctk.CTkFrame(
+            sidebar,
+            fg_color="#1b1f27",
+            corner_radius=8,
+            border_color=BORDER,
+            border_width=1,
+        )
+        self.preprocessing_parameters_frame.grid(
+            row=21, column=0, sticky="ew", padx=16, pady=(3, 1)
+        )
+        self.preprocessing_parameters_frame.grid_columnconfigure(1, weight=1)
+        self._rebuild_preprocessing_parameter_entries("none")
+
+    def _rebuild_preprocessing_parameter_entries(self, method: str) -> None:
+        for child in self.preprocessing_parameters_frame.winfo_children():
+            child.destroy()
+        self.preprocessing_parameter_vars.clear()
+        self.preprocessing_parameter_entries.clear()
+        fields = PREPROCESSING_PARAMETERS.get(method, ())
+        if not fields:
+            ctk.CTkLabel(
+                self.preprocessing_parameters_frame,
+                text="No method parameters",
+                text_color=MUTED,
+                font=ctk.CTkFont(size=10),
+                anchor="w",
+            ).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=8)
+            return
+
+        for row, (name, label, default, _is_integer) in enumerate(fields):
+            ctk.CTkLabel(
+                self.preprocessing_parameters_frame,
+                text=label,
+                text_color=MUTED,
+                font=ctk.CTkFont(size=10),
+                anchor="w",
+            ).grid(row=row, column=0, sticky="w", padx=(9, 5), pady=4)
+            value = StringVar(value=default)
+            entry = ctk.CTkEntry(
+                self.preprocessing_parameters_frame,
+                width=78,
+                height=27,
+                textvariable=value,
+                justify="center",
+                border_color=BORDER,
+                fg_color="#20232b",
+                text_color=TEXT,
+            )
+            entry.grid(row=row, column=1, sticky="e", padx=8, pady=4)
+            entry.bind("<Return>", self._on_preprocessing_configuration_changed)
+            entry.bind("<FocusOut>", self._on_preprocessing_configuration_changed)
+            self.preprocessing_parameter_vars[name] = value
+            self.preprocessing_parameter_entries.append(entry)
+
+    def _on_preprocessing_method_change(self, label: str) -> None:
+        method = PREPROCESSING_LABEL_TO_ID.get(label)
+        if method is None:
+            self.status_var.set(f"Unsupported preprocessing method: {label}")
+            return
+        self._rebuild_preprocessing_parameter_entries(method)
+        self._on_preprocessing_configuration_changed()
+
+    def _current_preprocessing_config(
+        self,
+        *,
+        enabled: bool | None = None,
+    ) -> PreprocessingConfig:
+        is_enabled = (
+            self.preprocessing_enabled_var.get() if enabled is None else enabled
+        )
+        label = self.preprocessing_method_var.get()
+        method = PREPROCESSING_LABEL_TO_ID.get(label)
+        if method is None:
+            raise ValueError(f"unsupported preprocessing method: {label}")
+        if not is_enabled:
+            return make_preprocessing_config(False, method)
+
+        values: dict[str, int | float] = {}
+        for name, _label, _default, is_integer in PREPROCESSING_PARAMETERS.get(
+            method, ()
+        ):
+            raw_value = self.preprocessing_parameter_vars[name].get().strip()
+            try:
+                value: int | float
+                if is_integer:
+                    value = int(raw_value)
+                    if str(value) != raw_value:
+                        raise ValueError
+                else:
+                    value = float(raw_value)
+            except ValueError as error:
+                kind = "integer" if is_integer else "number"
+                raise ValueError(f"{name} must be a valid {kind}") from error
+            values[name] = value
+        return make_preprocessing_config(True, method, values)
+
+    @staticmethod
+    def _preprocessing_description(config: PreprocessingConfig) -> str:
+        if not config.enabled:
+            return "OFF · mandatory preparation only"
+        if config.method == "none":
+            return "ON · no optional operation selected"
+        values = ", ".join(
+            f"{name}={value:g}" if isinstance(value, float) else f"{name}={value}"
+            for name, value in config.parameters
+        )
+        label = PREPROCESSING_ID_TO_LABEL.get(
+            config.method,
+            config.method.replace("_", " ").title(),
+        )
+        return f"ON · {label} · {values}"
+
+    def _on_preprocessing_configuration_changed(
+        self, _event: object = None
+    ) -> None:
+        self._invalidate_results()
+        try:
+            config = self._current_preprocessing_config()
+        except (TypeError, ValueError) as error:
+            self.status_var.set(f"Invalid preprocessing settings: {error}")
+            if self.current_page == "processing":
+                self._refresh_preprocessing_preview(
+                    preprocessing=PreprocessingConfig()
+                )
+                if "preprocessed" in self.result_panels:
+                    self.result_panels["preprocessed"].show_empty_state(
+                        f"Invalid preprocessing settings: {error}"
+                    )
+            return
+        if self.current_page == "processing":
+            self._refresh_preprocessing_preview(preprocessing=config)
+        if config.enabled:
+            self.status_var.set(
+                f"Preprocessing configured · {self._preprocessing_description(config)}"
+            )
+        elif (
+            self.preprocessing_enabled_var.get()
+            and config.method == "none"
+        ):
+            self.status_var.set(
+                "Preprocessing is enabled, but no optional method is selected."
+            )
+        else:
+            self.status_var.set("Optional preprocessing disabled.")
+
+    def _refresh_preprocessing_preview(
+        self,
+        *,
+        preprocessing: PreprocessingConfig | None = None,
+    ) -> None:
+        if self.selected_image is None:
+            if "original" in self.result_panels:
+                self.result_panels["original"].show_empty_state(
+                    "Select an image to preview the source."
+                )
+            if "preprocessed" in self.result_panels:
+                self.result_panels["preprocessed"].show_empty_state(
+                    "The FFT input will appear after selecting an image."
+                )
+            return
+        try:
+            config = (
+                self._current_preprocessing_config()
+                if preprocessing is None
+                else preprocessing
+            )
+            original, processed, source_size, config = prepare_image_preview(
+                self.selected_image,
+                config,
+            )
+        except (OSError, TypeError, ValueError, cv2.error) as error:
+            LOGGER.exception("Could not prepare preprocessing preview")
+            try:
+                original, _, source_size, _ = prepare_image_preview(
+                    self.selected_image
+                )
+                width, height = source_size
+                detail = (
+                    f"{self.selected_image_path.name} · {width} × {height} px"
+                    if self.selected_image_path is not None
+                    else f"{width} × {height} px"
+                )
+                if "original" in self.result_panels:
+                    self.result_panels["original"].show_array(
+                        original, detail=detail
+                    )
+            except (OSError, TypeError, ValueError, cv2.error):
+                LOGGER.exception("Could not prepare grayscale source preview")
+            if "preprocessed" in self.result_panels:
+                self.result_panels["preprocessed"].show_empty_state(
+                    f"Preprocessing unavailable: {error}"
+                )
+            return
+
+        width, height = source_size
+        filename = (
+            self.selected_image_path.name
+            if self.selected_image_path is not None
+            else ""
+        )
+        detail = f"{filename} · {width} × {height} px"
+        if "original" in self.result_panels:
+            self.result_panels["original"].show_array(original, detail=detail)
+        if "preprocessed" in self.result_panels:
+            self.result_panels["preprocessed"].show_array(
+                processed,
+                detail=self._preprocessing_description(config),
+            )
+        if "original" in self.comparison_panels:
+            self.comparison_panels["original"].show_array(original, detail=detail)
 
     def _build_content(self) -> None:
         content = ctk.CTkFrame(self.root, fg_color=PAGE_BACKGROUND, corner_radius=0)
@@ -390,6 +699,20 @@ class ImageEdgeDetectionApp:
         self.stage_badge.grid(row=0, column=1, rowspan=2, sticky="e")
         action_bar = ctk.CTkFrame(header, fg_color="transparent")
         action_bar.grid(row=2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        self.preprocessing_compare_button = ctk.CTkButton(
+            action_bar,
+            text="Compare Preprocessing",
+            width=180,
+            height=32,
+            fg_color="#203b39",
+            hover_color="#28544e",
+            border_color="#31665e",
+            border_width=1,
+            text_color="#c9f0e9",
+            command=self._run_preprocessing_comparison,
+            state="disabled",
+        )
+        self.preprocessing_compare_button.pack(side="left", padx=(0, 8))
         self.save_results_button = ctk.CTkButton(
             action_bar,
             text="Save Results · PNG",
@@ -681,7 +1004,16 @@ class ImageEdgeDetectionApp:
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(1, 9))
 
         panel_specs = (
-            ("original", "Original Image", "Select an image to preview the source."),
+            (
+                "original",
+                "Original Grayscale",
+                "Select an image to preview its mandatory grayscale input.",
+            ),
+            (
+                "preprocessed",
+                "Preprocessed Grayscale · FFT Input",
+                "Optional preprocessing output will appear here.",
+            ),
             (
                 "magnitude",
                 "Fourier Magnitude Spectrum",
@@ -717,14 +1049,8 @@ class ImageEdgeDetectionApp:
                 pady=(0, 10),
             )
             self.result_panels[key] = panel
-            if index == 0:
+            if key == "original":
                 self.original_panel = panel
-                if self.selected_image is not None and self.selected_image_path is not None:
-                    height, width = self.selected_image.height, self.selected_image.width
-                    panel.show_image(
-                        self.selected_image,
-                        f"{self.selected_image_path.name} · {width} × {height}",
-                    )
 
         ctk.CTkLabel(
             frame,
@@ -768,27 +1094,41 @@ class ImageEdgeDetectionApp:
                 pady=(0, 10),
             )
             self.comparison_panels[key] = panel
-            if index == 0 and self.selected_image is not None:
-                detail = ""
-                if self.selected_image_path is not None:
-                    detail = self.selected_image_path.name
-                panel.show_image(self.selected_image, detail)
-
-        self._build_statistics(frame, row=6)
+        try:
+            preview_config = self._current_preprocessing_config(
+                enabled=True if self.showing_preprocessing_comparison else None
+            )
+        except (TypeError, ValueError):
+            preview_config = PreprocessingConfig()
+        self._refresh_preprocessing_preview(preprocessing=preview_config)
+        next_row = self._build_statistics(frame, row=6)
+        chart_title_row = next_row
+        chart_row = chart_title_row + 1
         ctk.CTkLabel(
             frame,
             text=(
-                "METRIC COMPARISON"
-                if self.selected_algorithm == "Compare"
-                else "PROCESSING METRICS"
+                "PREPROCESSING IMPACT"
+                if self.showing_preprocessing_comparison
+                else (
+                    "METRIC COMPARISON"
+                    if self.selected_algorithm == "Compare"
+                    else "PROCESSING METRICS"
+                )
             ),
             text_color=MUTED,
             font=ctk.CTkFont(size=10, weight="bold"),
             anchor="w",
-        ).grid(row=9, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
+        ).grid(
+            row=chart_title_row,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=4,
+            pady=(9, 9),
+        )
         self.comparison_charts = ComparisonCharts(frame)
         self.comparison_charts.grid(
-            row=10,
+            row=chart_row,
             column=0,
             columnspan=3,
             sticky="ew",
@@ -798,7 +1138,21 @@ class ImageEdgeDetectionApp:
         if self.processing_output is not None:
             self._render_processing_output(self.processing_output)
 
-    def _build_statistics(self, frame: ctk.CTkFrame, row: int) -> None:
+    def _statistics_group_names(self) -> tuple[str, ...]:
+        algorithms = (
+            ("Gaussian", "Butterworth")
+            if self.selected_algorithm == "Compare"
+            else (self.selected_algorithm,)
+        )
+        if self.showing_preprocessing_comparison:
+            return tuple(
+                f"{state} · {algorithm}"
+                for state in ("OFF", "ON")
+                for algorithm in algorithms
+            )
+        return tuple(algorithms)
+
+    def _build_statistics(self, frame: ctk.CTkFrame, row: int) -> int:
         ctk.CTkLabel(
             frame,
             text="PROCESSING STATISTICS",
@@ -806,18 +1160,15 @@ class ImageEdgeDetectionApp:
             font=ctk.CTkFont(size=10, weight="bold"),
             anchor="w",
         ).grid(row=row, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
-        algorithms = (
-            ("Gaussian", "Butterworth")
-            if self.selected_algorithm == "Compare"
-            else (self.selected_algorithm,)
-        )
         labels = (
             ("processing_time_seconds", "Processing time"),
             ("edge_density_percent", "Edge density"),
             ("mean_absolute_response", "Mean absolute response"),
             ("response_standard_deviation", "Response standard deviation"),
+            ("otsu_threshold", "Otsu threshold"),
         )
-        for algorithm_index, algorithm in enumerate(algorithms):
+        groups = self._statistics_group_names()
+        for algorithm_index, algorithm in enumerate(groups):
             stats = ctk.CTkFrame(
                 frame,
                 fg_color=CARD,
@@ -840,7 +1191,14 @@ class ImageEdgeDetectionApp:
                 text_color=ACCENT,
                 font=ctk.CTkFont(size=10, weight="bold"),
                 anchor="w",
-            ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 0))
+            ).grid(
+                row=0,
+                column=0,
+                columnspan=len(labels),
+                sticky="w",
+                padx=14,
+                pady=(10, 0),
+            )
             self.statistics_values[algorithm] = {}
             self.statistics_notes[algorithm] = {}
             for column, (key, label) in enumerate(labels):
@@ -874,6 +1232,7 @@ class ImageEdgeDetectionApp:
                 note_label.pack(anchor="w")
                 self.statistics_values[algorithm][key] = value_label
                 self.statistics_notes[algorithm][key] = note_label
+        return row + len(groups) + 1
 
     def _select_dataset_image(self, path: Path) -> None:
         try:
@@ -983,12 +1342,30 @@ class ImageEdgeDetectionApp:
             self.status_var.set("Butterworth order changed. Run processing to refresh results.")
 
     def _run_processing(self) -> None:
+        self._start_processing(preprocessing_comparison=False)
+
+    def _run_preprocessing_comparison(self) -> None:
+        self._start_processing(preprocessing_comparison=True)
+
+    def _start_processing(self, *, preprocessing_comparison: bool) -> None:
         if self._experiment_running or self._export_in_progress:
             return
         if self.selected_image is None or self.selected_image_path is None:
             self.status_var.set("Choose a dataset or external image before processing.")
             return
         if self._active_run_id is not None:
+            return
+        try:
+            preprocessing = self._current_preprocessing_config(
+                enabled=True if preprocessing_comparison else None
+            )
+            if (
+                preprocessing_comparison
+                and preprocessing.method == "none"
+            ):
+                raise ValueError("select a preprocessing method before comparing")
+        except (TypeError, ValueError) as error:
+            self.status_var.set(f"Invalid preprocessing settings: {error}")
             return
 
         self._run_sequence += 1
@@ -1007,14 +1384,32 @@ class ImageEdgeDetectionApp:
         algorithm = self.selected_algorithm
         radius = self.cutoff_radius
         order = self.butterworth_order
+        self.showing_preprocessing_comparison = preprocessing_comparison
         self.processing_output = None
+        if self.current_page == "processing":
+            self._show_page("processing")
         self.run_button.configure(state="disabled", text="Processing…")
-        self.status_var.set(f"Processing {algorithm} · please wait…")
+        if preprocessing_comparison:
+            self.status_var.set(
+                f"Comparing preprocessing OFF/ON · {algorithm} · please wait…"
+            )
+        else:
+            self.status_var.set(f"Processing {algorithm} · please wait…")
         self._clear_processing_display()
         self._update_action_states()
         Thread(
             target=self._process_in_background,
-            args=(run_id, image, filename, category, algorithm, radius, order),
+            args=(
+                run_id,
+                image,
+                filename,
+                category,
+                algorithm,
+                radius,
+                order,
+                preprocessing,
+                preprocessing_comparison,
+            ),
             daemon=True,
         ).start()
 
@@ -1027,16 +1422,30 @@ class ImageEdgeDetectionApp:
         algorithm: AlgorithmMode,
         radius: float,
         order: int,
+        preprocessing: PreprocessingConfig,
+        preprocessing_comparison: bool,
     ) -> None:
         try:
-            output = process_image(
-                image,
-                filename,
-                category,
-                algorithm,
-                radius,
-                order,
-            )
+            if preprocessing_comparison:
+                output: ProcessingOutput = compare_preprocessing(
+                    image,
+                    filename,
+                    category,
+                    algorithm,
+                    radius,
+                    order,
+                    preprocessing,
+                )
+            else:
+                output = process_image(
+                    image,
+                    filename,
+                    category,
+                    algorithm,
+                    radius,
+                    order,
+                    preprocessing,
+                )
         except Exception as error:
             LOGGER.exception("Image processing failed for %s", filename)
             self.root.after(0, self._processing_failed, run_id, error)
@@ -1053,7 +1462,7 @@ class ImageEdgeDetectionApp:
         self._update_action_states()
 
     def _processing_succeeded(
-        self, run_id: int, output: ImageProcessingResult
+        self, run_id: int, output: ProcessingOutput
     ) -> None:
         if self._active_run_id != run_id:
             return
@@ -1061,10 +1470,17 @@ class ImageEdgeDetectionApp:
         self.processing_output = output
         self.run_button.configure(state="normal", text="Run processing")
         self._render_processing_output(output)
-        self.status_var.set(
-            f"Completed {output.algorithm_mode} processing · "
-            f"{len(output.algorithm_results)} result(s)"
-        )
+        if isinstance(output, PreprocessingComparisonResult):
+            algorithm_count = len(output.with_preprocessing.algorithm_results)
+            self.status_var.set(
+                "Preprocessing OFF/ON comparison complete · "
+                f"{algorithm_count} algorithm(s) in each state"
+            )
+        else:
+            self.status_var.set(
+                f"Completed {output.algorithm_mode} processing · "
+                f"{len(output.algorithm_results)} result(s)"
+            )
         self._update_action_states()
 
     def _invalidate_results(self) -> None:
@@ -1080,22 +1496,12 @@ class ImageEdgeDetectionApp:
         if self.comparison_charts is not None:
             self.comparison_charts.show_empty_state()
         for key, panel in self.result_panels.items():
-            if key == "original" and self.selected_image is not None:
-                detail = ""
-                if self.selected_image_path is not None:
-                    detail = (
-                        f"{self.selected_image_path.name} · "
-                        f"{self.selected_image.width} × {self.selected_image.height}"
-                    )
-                panel.show_image(self.selected_image, detail)
-            else:
+            if key not in ("original", "preprocessed"):
                 panel.show_empty_state(self.result_empty_states[key])
 
         for key, panel in self.comparison_panels.items():
-            if key == "original" and self.selected_image is not None:
-                panel.show_image(self.selected_image)
-            elif key != "original":
-                panel.show_empty_state("Run Compare to populate.")
+            if key != "original":
+                panel.show_empty_state("Run processing to populate.")
 
         for values in self.statistics_values.values():
             for value_label in values.values():
@@ -1104,7 +1510,7 @@ class ImageEdgeDetectionApp:
             for note_label in notes.values():
                 note_label.configure(text="Will appear after processing")
 
-    def _render_processing_output(self, output: ImageProcessingResult) -> None:
+    def _render_processing_output(self, output: ProcessingOutput) -> None:
         if not self.result_panels:
             return
         filename = (
@@ -1112,81 +1518,246 @@ class ImageEdgeDetectionApp:
             if self.selected_image_path is not None
             else ""
         )
-        width, height = output.source_size
-        self.result_panels["original"].show_array(
-            output.grayscale_image,
-            detail=f"{filename} · {width} × {height} px",
-        )
-        self.result_panels["magnitude"].show_array(output.magnitude_spectrum)
-        if self.comparison_charts is not None:
-            self.comparison_charts.show_results(output.algorithm_results)
-
-        result_by_algorithm = {
-            result.algorithm: result for result in output.algorithm_results
-        }
-        if output.algorithm_mode == "Compare":
-            ordered_results = (
-                result_by_algorithm["Gaussian"],
-                result_by_algorithm["Butterworth"],
-            )
-            self.result_panels["filtered_spectrum"].show_arrays(
-                tuple(
-                    (result.filtered_magnitude_spectrum, result.algorithm)
-                    for result in ordered_results
-                )
-            )
-            self.result_panels["response"].show_arrays(
-                tuple(
-                    (
-                        result.postprocessed.normalized_response,
-                        result.algorithm,
-                    )
-                    for result in ordered_results
-                )
-            )
-            self.result_panels["edges"].show_arrays(
-                tuple(
-                    (result.postprocessed.edge_map, result.algorithm)
-                    for result in ordered_results
-                )
-            )
-            self.comparison_panels["original"].show_array(output.grayscale_image)
-            self.comparison_panels["gaussian_response"].show_array(
-                result_by_algorithm["Gaussian"].postprocessed.normalized_response
-            )
-            self.comparison_panels["butterworth_response"].show_array(
-                result_by_algorithm["Butterworth"].postprocessed.normalized_response
-            )
-            self.comparison_panels["gaussian_edges"].show_array(
-                result_by_algorithm["Gaussian"].postprocessed.edge_map
-            )
-            self.comparison_panels["butterworth_edges"].show_array(
-                result_by_algorithm["Butterworth"].postprocessed.edge_map
-            )
+        if isinstance(output, PreprocessingComparisonResult):
+            self._render_preprocessing_comparison(output, filename)
         else:
-            result = output.algorithm_results[0]
-            self.result_panels["filtered_spectrum"].show_array(
-                result.filtered_magnitude_spectrum
+            width, height = output.source_size
+            detail = f"{filename} · {width} × {height} px"
+            self.result_panels["original"].show_array(
+                output.original_grayscale_image,
+                detail=detail,
             )
-            self.result_panels["response"].show_array(
-                result.postprocessed.normalized_response
+            self.result_panels["preprocessed"].show_array(
+                output.preprocessed_grayscale_image,
+                detail=self._preprocessing_description(
+                    output.preprocessing_config
+                ),
             )
-            self.result_panels["edges"].show_array(result.postprocessed.edge_map)
-            for key, panel in self.comparison_panels.items():
-                if key == "original":
-                    panel.show_array(output.grayscale_image)
-                else:
-                    panel.show_empty_state("Run Compare to populate.")
+            self.result_panels["magnitude"].show_array(output.magnitude_spectrum)
+            self._render_algorithm_outputs(output.algorithm_results)
+            if output.algorithm_mode == "Compare":
+                result_by_algorithm = {
+                    result.algorithm: result for result in output.algorithm_results
+                }
+                self._render_comparison_workspace(
+                    output.grayscale_image,
+                    result_by_algorithm,
+                    state_label=None,
+                )
+            else:
+                self.comparison_panels["original"].show_array(
+                    output.grayscale_image
+                )
+                self._clear_algorithm_comparison_panels(
+                    set(result.algorithm for result in output.algorithm_results)
+                )
+            self._render_statistics(output.algorithm_results)
 
-        for result in output.algorithm_results:
-            values = self.statistics_values.get(result.algorithm)
-            notes = self.statistics_notes.get(result.algorithm)
+    def _render_algorithm_outputs(
+        self,
+        results: tuple[AlgorithmProcessingResult, ...],
+    ) -> None:
+        if self.comparison_charts is not None:
+            self.comparison_charts.show_results(
+                results,
+                labels=tuple(result.algorithm for result in results),
+            )
+        self.result_panels["filtered_spectrum"].show_arrays(
+            tuple(
+                (result.filtered_magnitude_spectrum, result.algorithm)
+                for result in results
+            )
+        )
+        self.result_panels["response"].show_arrays(
+            tuple(
+                (result.postprocessed.normalized_response, result.algorithm)
+                for result in results
+            )
+        )
+        self.result_panels["edges"].show_arrays(
+            tuple(
+                (result.postprocessed.edge_map, result.algorithm)
+                for result in results
+            )
+        )
+
+    def _render_preprocessing_comparison(
+        self,
+        output: PreprocessingComparisonResult,
+        filename: str,
+    ) -> None:
+        off = output.without_preprocessing
+        on = output.with_preprocessing
+        width, height = off.source_size
+        detail = f"{filename} · {width} × {height} px"
+        self.result_panels["original"].show_array(
+            off.original_grayscale_image,
+            detail=detail,
+        )
+        self.result_panels["preprocessed"].show_array(
+            on.preprocessed_grayscale_image,
+            detail=self._preprocessing_description(output.preprocessing_config),
+        )
+        self.result_panels["magnitude"].show_arrays(
+            (
+                (off.magnitude_spectrum, "OFF"),
+                (on.magnitude_spectrum, "ON"),
+            )
+        )
+
+        labeled_results = tuple(
+            (state, result)
+            for state, image_result in (("OFF", off), ("ON", on))
+            for result in image_result.algorithm_results
+        )
+        if self.comparison_charts is not None:
+            self.comparison_charts.show_results(
+                tuple(result for _, result in labeled_results),
+                labels=tuple(
+                    f"{state} · {result.algorithm}"
+                    for state, result in labeled_results
+                ),
+            )
+        self.result_panels["filtered_spectrum"].show_arrays(
+            tuple(
+                (
+                    result.filtered_magnitude_spectrum,
+                    f"{state} · {result.algorithm}",
+                )
+                for state, result in labeled_results
+            )
+        )
+        self.result_panels["response"].show_arrays(
+            tuple(
+                (
+                    result.postprocessed.normalized_response,
+                    f"{state} · {result.algorithm}",
+                )
+                for state, result in labeled_results
+            )
+        )
+        self.result_panels["edges"].show_arrays(
+            tuple(
+                (
+                    result.postprocessed.edge_map,
+                    f"{state} · {result.algorithm}",
+                )
+                for state, result in labeled_results
+            )
+        )
+        self.comparison_panels["original"].show_arrays(
+            (
+                (off.grayscale_image, "OFF"),
+                (on.grayscale_image, "ON"),
+            )
+        )
+        for algorithm in ("Gaussian", "Butterworth"):
+            per_algorithm = {
+                state: result
+                for state, result in labeled_results
+                if result.algorithm == algorithm
+            }
+            response_key = f"{algorithm.lower()}_response"
+            edges_key = f"{algorithm.lower()}_edges"
+            if per_algorithm:
+                self.comparison_panels[response_key].show_arrays(
+                    tuple(
+                        (
+                            result.postprocessed.normalized_response,
+                            state,
+                        )
+                        for state, result in per_algorithm.items()
+                    )
+                )
+                self.comparison_panels[edges_key].show_arrays(
+                    tuple(
+                        (result.postprocessed.edge_map, state)
+                        for state, result in per_algorithm.items()
+                    )
+                )
+            else:
+                self.comparison_panels[response_key].show_empty_state(
+                    f"{algorithm} was not selected for this run."
+                )
+                self.comparison_panels[edges_key].show_empty_state(
+                    f"{algorithm} was not selected for this run."
+                )
+        self._render_statistics(
+            tuple(result for _, result in labeled_results),
+            labels=tuple(
+                f"{state} · {result.algorithm}"
+                for state, result in labeled_results
+            ),
+        )
+
+    def _render_comparison_workspace(
+        self,
+        grayscale_image: np.ndarray,
+        results_by_algorithm: dict[str, AlgorithmProcessingResult],
+        *,
+        state_label: str | None,
+    ) -> None:
+        self.comparison_panels["original"].show_array(grayscale_image)
+        for algorithm in ("Gaussian", "Butterworth"):
+            result = results_by_algorithm.get(algorithm)
+            response_key = f"{algorithm.lower()}_response"
+            edges_key = f"{algorithm.lower()}_edges"
+            if result is None:
+                self.comparison_panels[response_key].show_empty_state(
+                    f"{algorithm} was not selected for this run."
+                )
+                self.comparison_panels[edges_key].show_empty_state(
+                    f"{algorithm} was not selected for this run."
+                )
+                continue
+            if state_label is None:
+                self.comparison_panels[response_key].show_array(
+                    result.postprocessed.normalized_response
+                )
+                self.comparison_panels[edges_key].show_array(
+                    result.postprocessed.edge_map
+                )
+            else:
+                self.comparison_panels[response_key].show_array(
+                    result.postprocessed.normalized_response,
+                    detail=state_label,
+                )
+                self.comparison_panels[edges_key].show_array(
+                    result.postprocessed.edge_map,
+                    detail=state_label,
+                )
+
+    def _clear_algorithm_comparison_panels(
+        self, included_algorithms: set[str]
+    ) -> None:
+        for algorithm in ("Gaussian", "Butterworth"):
+            if algorithm in included_algorithms:
+                continue
+            for suffix in ("response", "edges"):
+                self.comparison_panels[
+                    f"{algorithm.lower()}_{suffix}"
+                ].show_empty_state(f"{algorithm} was not selected for this run.")
+
+    def _render_statistics(
+        self,
+        results: Sequence[AlgorithmProcessingResult],
+        *,
+        labels: Sequence[str] | None = None,
+    ) -> None:
+        for index, result in enumerate(results):
+            group = (
+                labels[index]
+                if labels is not None
+                else result.algorithm
+            )
+            values = self.statistics_values.get(group)
+            notes = self.statistics_notes.get(group)
             if values is None or notes is None:
                 continue
             formatted = {
                 "processing_time_seconds": (
                     f"{result.processing_time_seconds:.4f}",
-                    "seconds",
+                    "seconds · preprocessing excluded",
                 ),
                 "edge_density_percent": (
                     f"{result.edge_density_percent:.2f}",
@@ -1199,6 +1770,10 @@ class ImageEdgeDetectionApp:
                 "response_standard_deviation": (
                     f"{result.response_standard_deviation:.4f}",
                     "intensity",
+                ),
+                "otsu_threshold": (
+                    f"{result.postprocessed.otsu_threshold:.2f}",
+                    "uint8 threshold",
                 ),
             }
             for key, (value, unit) in formatted.items():
@@ -1219,6 +1794,18 @@ class ImageEdgeDetectionApp:
                 and not self._experiment_running
                 and not self._export_in_progress
                 and self._active_run_id is None
+                else "disabled"
+            )
+        )
+        selected_method = PREPROCESSING_LABEL_TO_ID.get(
+            self.preprocessing_method_var.get()
+        )
+        self.preprocessing_compare_button.configure(
+            state=(
+                "normal"
+                if self.selected_image is not None
+                and selected_method not in (None, "none")
+                and not busy
                 else "disabled"
             )
         )
@@ -1375,11 +1962,39 @@ class ImageEdgeDetectionApp:
             or self._export_in_progress
         ):
             return
+        if self.snapshot.total_images != 36 or self.snapshot.missing_categories:
+            message = (
+                "Dataset experiments require all 36 images in the six expected "
+                "categories. Refresh the dataset and try again."
+            )
+            self.status_var.set(message)
+            messagebox.showerror(
+                "Dataset is incomplete",
+                message,
+                parent=self.root,
+            )
+            return
+        try:
+            preprocessing = self._current_preprocessing_config(enabled=True)
+            if preprocessing.method == "none":
+                raise ValueError("choose a preprocessing method for the ON state")
+        except (TypeError, ValueError) as error:
+            self.status_var.set(f"Invalid preprocessing settings: {error}")
+            messagebox.showerror(
+                "Invalid preprocessing settings",
+                str(error),
+                parent=self.root,
+            )
+            return
         output_directory = self._next_experiment_output_directory()
+        run_count = 36 * len(build_experiment_plan()) * 2
         if not messagebox.askyesno(
             "Run dataset experiments?",
-            "This runs all 468 experiment configurations over the 36-image "
-            "dataset. Existing experiment results will not be overwritten.\n\n"
+            "This runs every filter configuration over the 36-image dataset "
+            "with preprocessing OFF and ON "
+            f"({self._preprocessing_description(preprocessing)}), for "
+            f"{run_count} total runs. Existing experiment results will not be "
+            "overwritten.\n\n"
             f"New results will be saved in:\n{output_directory}\n\nContinue?",
             parent=self.root,
         ):
@@ -1399,18 +2014,26 @@ class ImageEdgeDetectionApp:
         self.experiment_progress.grid()
         self.experiment_progress.start()
         self.status_var.set(
-            "Running dataset experiments · 36 images · 468 configurations…"
+            f"Running dataset experiments · {self.snapshot.total_images} images · "
+            f"{run_count} runs · preprocessing OFF/ON…"
         )
         self._update_action_states()
         Thread(
             target=self._run_experiments_in_background,
-            args=(output_directory,),
+            args=(output_directory, preprocessing),
             daemon=True,
         ).start()
 
-    def _run_experiments_in_background(self, output_directory: Path) -> None:
+    def _run_experiments_in_background(
+        self,
+        output_directory: Path,
+        preprocessing: PreprocessingConfig,
+    ) -> None:
         try:
-            report = run_all_experiments(output_dir=output_directory)
+            report = run_all_experiments(
+                output_dir=output_directory,
+                preprocessing_configs=(PreprocessingConfig(), preprocessing),
+            )
         except Exception as error:
             LOGGER.exception("Dataset experiment run failed")
             self.root.after(
@@ -1454,6 +2077,7 @@ class ImageEdgeDetectionApp:
 
     def _reset(self) -> None:
         self._invalidate_results()
+        self.showing_preprocessing_comparison = False
         self.selected_algorithm = "Gaussian"
         self.algorithm_selector.set(self.selected_algorithm)
         self._update_order_control_state()
@@ -1463,6 +2087,9 @@ class ImageEdgeDetectionApp:
         self.order_text.set("2")
         self.cutoff_slider.set(self.cutoff_radius)
         self.order_slider.set(self.butterworth_order)
+        self.preprocessing_enabled_var.set(False)
+        self.preprocessing_method_var.set("None")
+        self._rebuild_preprocessing_parameter_entries("none")
         self.selected_image_path = None
         self.selected_image = None
         self._update_action_states()

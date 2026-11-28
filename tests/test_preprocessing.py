@@ -5,12 +5,17 @@ import numpy as np
 import pytest
 
 from algorithms.preprocessing import (
+    PreprocessingConfig,
+    apply_preprocessing,
     adjust_brightness,
     adjust_contrast,
     bilateral_filter,
+    clahe_equalization,
     denoise_image,
     flip_image,
     gaussian_blur,
+    gamma_correction,
+    make_preprocessing_config,
     median_filter,
     preprocess_image,
     read_image,
@@ -443,3 +448,75 @@ def test_all_image_operations_leave_input_unchanged(color_image: np.ndarray) -> 
         assert isinstance(result, np.ndarray)
         assert result.dtype == np.uint8
         np.testing.assert_array_equal(image, original)
+
+
+@pytest.mark.parametrize(
+    ("method", "parameters"),
+    [
+        ("median", {"kernel_size": 3}),
+        ("gaussian", {"kernel_size": 3, "sigma": 1.2}),
+        (
+            "bilateral",
+            {"diameter": 5, "sigma_color": 30, "sigma_space": 40},
+        ),
+        ("brightness_contrast", {"brightness": 12, "contrast": 1.1}),
+        ("gamma", {"gamma": 0.8}),
+        ("clahe", {"clip_limit": 2, "tile_grid_size": 4}),
+    ],
+)
+def test_optional_preprocessing_methods_preserve_shape_and_input(
+    method: str,
+    parameters: dict[str, int | float],
+    gray_image: np.ndarray,
+) -> None:
+    config = make_preprocessing_config(True, method, parameters)
+    original = gray_image.copy()
+
+    result = apply_preprocessing(gray_image, config)
+
+    assert result.shape == gray_image.shape
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(gray_image, original)
+
+
+def test_gamma_correction_identity_and_validation(gray_image: np.ndarray) -> None:
+    np.testing.assert_array_equal(gamma_correction(gray_image, 1), gray_image)
+    with pytest.raises(ValueError, match="greater than zero"):
+        gamma_correction(gray_image, 0)
+
+
+def test_clahe_requires_grayscale_and_valid_grid(color_image: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="grayscale"):
+        clahe_equalization(color_image)
+    with pytest.raises(ValueError, match="positive integers"):
+        clahe_equalization(np.zeros((8, 8), dtype=np.uint8), tile_grid_size=(0, 8))
+
+
+@pytest.mark.parametrize(
+    ("method", "parameters", "error"),
+    [
+        ("median", {"kernel_size": 2}, ValueError),
+        ("gaussian", {"sigma": -1}, ValueError),
+        ("bilateral", {"sigma_color": 0}, ValueError),
+        ("gamma", {"gamma": 0}, ValueError),
+        ("clahe", {"clip_limit": 0}, ValueError),
+        ("unknown", {}, ValueError),
+    ],
+)
+def test_preprocessing_configuration_rejects_invalid_values(
+    method: str,
+    parameters: dict[str, int | float],
+    error: type[Exception],
+) -> None:
+    with pytest.raises(error):
+        make_preprocessing_config(True, method, parameters)
+
+
+def test_disabled_preprocessing_is_a_copy(gray_image: np.ndarray) -> None:
+    config = PreprocessingConfig()
+
+    result = apply_preprocessing(gray_image, config)
+
+    np.testing.assert_array_equal(result, gray_image)
+    assert result is not gray_image
+    assert make_preprocessing_config(True, "none") == PreprocessingConfig()

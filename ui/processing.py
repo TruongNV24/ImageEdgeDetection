@@ -19,7 +19,13 @@ from algorithms.fourier import (
     shift_frequency,
 )
 from algorithms.gaussian import process_gaussian
-from algorithms.preprocessing import resize_with_padding, to_grayscale
+from algorithms.preprocessing import (
+    PreprocessingConfig,
+    apply_preprocessing,
+    normalize_preprocessing_config,
+    resize_with_padding,
+    to_grayscale,
+)
 from run_experiments import (
     NORMALIZED_IMAGE_SIZE,
     ExperimentConfig,
@@ -57,9 +63,21 @@ class ImageProcessingResult:
 
     algorithm_mode: AlgorithmMode
     source_size: tuple[int, int]
+    original_grayscale_image: np.ndarray
+    preprocessed_grayscale_image: np.ndarray
     grayscale_image: np.ndarray
     magnitude_spectrum: np.ndarray
     algorithm_results: tuple[AlgorithmProcessingResult, ...]
+    preprocessing_config: PreprocessingConfig
+
+
+@dataclass(frozen=True)
+class PreprocessingComparisonResult:
+    """Same-image OFF/ON processing outputs with identical filter parameters."""
+
+    without_preprocessing: ImageProcessingResult
+    with_preprocessing: ImageProcessingResult
+    preprocessing_config: PreprocessingConfig
 
 
 def _validate_parameters(algorithm: str, radius: Real, order: int) -> float:
@@ -96,6 +114,17 @@ def _preprocess_image(image: Image.Image) -> tuple[np.ndarray, tuple[int, int]]:
     return grayscale_image, source_size
 
 
+def prepare_image_preview(
+    image: Image.Image,
+    preprocessing: PreprocessingConfig | None = None,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int], PreprocessingConfig]:
+    """Return mandatory grayscale, optional-preprocessed grayscale, and metadata."""
+    original_grayscale, source_size = _preprocess_image(image)
+    config = normalize_preprocessing_config(preprocessing)
+    processed_grayscale = apply_preprocessing(original_grayscale, config)
+    return original_grayscale, processed_grayscale, source_size, config
+
+
 def _run_algorithm(
     algorithm: AlgorithmName,
     image: np.ndarray,
@@ -103,14 +132,27 @@ def _run_algorithm(
     order: int,
     filename: str,
     category: str,
+    preprocessing_config: PreprocessingConfig,
 ) -> AlgorithmProcessingResult:
     if algorithm == "Gaussian":
         actual_d0 = gaussian_d0_for_half_gain(radius)
-        config = ExperimentConfig("interactive", "gaussian", int(radius), actual_d0, None)
+        config = ExperimentConfig(
+            "interactive",
+            "gaussian",
+            int(radius),
+            actual_d0,
+            None,
+            preprocessing_config,
+        )
     else:
         actual_d0 = radius
         config = ExperimentConfig(
-            "interactive", "butterworth", int(radius), actual_d0, order
+            "interactive",
+            "butterworth",
+            int(radius),
+            actual_d0,
+            order,
+            preprocessing_config,
         )
 
     started = perf_counter()
@@ -155,22 +197,17 @@ def _run_algorithm(
     )
 
 
-def process_image(
-    image: Image.Image,
+def _process_prepared_image(
+    original_grayscale_image: np.ndarray,
+    grayscale_image: np.ndarray,
+    source_size: tuple[int, int],
     filename: str,
     category: str,
     algorithm: AlgorithmMode,
-    radius: Real,
-    order: int = 2,
+    radius: float,
+    order: int,
+    preprocessing_config: PreprocessingConfig,
 ) -> ImageProcessingResult:
-    """Process one Pillow image through the existing project pipeline."""
-    radius_value = _validate_parameters(algorithm, radius, order)
-    if not isinstance(filename, str) or not filename.strip():
-        raise ValueError("filename must not be empty")
-    if not isinstance(category, str) or not category.strip():
-        raise ValueError("category must not be empty")
-
-    grayscale_image, source_size = _preprocess_image(image)
     shifted_spectrum = shift_frequency(fourier_transform(grayscale_image))
     magnitude_spectrum = calculate_magnitude_spectrum(shifted_spectrum)
 
@@ -184,17 +221,109 @@ def process_image(
         _run_algorithm(
             name,
             grayscale_image,
-            radius_value,
+            radius,
             int(order) if name == "Butterworth" else 2,
             filename,
             category,
+            preprocessing_config,
         )
         for name in names
     )
     return ImageProcessingResult(
         algorithm_mode=algorithm,
         source_size=source_size,
+        original_grayscale_image=original_grayscale_image,
+        preprocessed_grayscale_image=grayscale_image,
         grayscale_image=grayscale_image,
         magnitude_spectrum=magnitude_spectrum,
         algorithm_results=results,
+        preprocessing_config=preprocessing_config,
+    )
+
+
+def _validate_image_metadata(filename: str, category: str) -> None:
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("filename must not be empty")
+    if not isinstance(category, str) or not category.strip():
+        raise ValueError("category must not be empty")
+
+
+def process_image(
+    image: Image.Image,
+    filename: str,
+    category: str,
+    algorithm: AlgorithmMode,
+    radius: Real,
+    order: int = 2,
+    preprocessing: PreprocessingConfig | None = None,
+) -> ImageProcessingResult:
+    """Process one Pillow image with the optional operation after mandatory preparation."""
+    radius_value = _validate_parameters(algorithm, radius, order)
+    _validate_image_metadata(filename, category)
+    (
+        original_grayscale_image,
+        grayscale_image,
+        source_size,
+        preprocessing_config,
+    ) = prepare_image_preview(image, preprocessing)
+    return _process_prepared_image(
+        original_grayscale_image,
+        grayscale_image,
+        source_size,
+        filename,
+        category,
+        algorithm,
+        radius_value,
+        order,
+        preprocessing_config,
+    )
+
+
+def compare_preprocessing(
+    image: Image.Image,
+    filename: str,
+    category: str,
+    algorithm: AlgorithmMode,
+    radius: Real,
+    order: int,
+    preprocessing: PreprocessingConfig,
+) -> PreprocessingComparisonResult:
+    """Run OFF and ON against the same mandatory-prepared image and filter settings."""
+    radius_value = _validate_parameters(algorithm, radius, order)
+    _validate_image_metadata(filename, category)
+    preprocessing_config = normalize_preprocessing_config(preprocessing)
+    if not preprocessing_config.enabled or preprocessing_config.method == "none":
+        raise ValueError("preprocessing comparison requires an enabled method")
+
+    original_grayscale_image, _, source_size, _ = prepare_image_preview(
+        image, PreprocessingConfig()
+    )
+    unprocessed = original_grayscale_image
+    processed = apply_preprocessing(original_grayscale_image, preprocessing_config)
+    off_result = _process_prepared_image(
+        original_grayscale_image,
+        unprocessed,
+        source_size,
+        filename,
+        category,
+        algorithm,
+        radius_value,
+        order,
+        PreprocessingConfig(),
+    )
+    on_result = _process_prepared_image(
+        original_grayscale_image,
+        processed,
+        source_size,
+        filename,
+        category,
+        algorithm,
+        radius_value,
+        order,
+        preprocessing_config,
+    )
+    return PreprocessingComparisonResult(
+        without_preprocessing=off_result,
+        with_preprocessing=on_result,
+        preprocessing_config=preprocessing_config,
     )

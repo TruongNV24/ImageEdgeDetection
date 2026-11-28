@@ -114,11 +114,28 @@ python main.py
 Giao diện hỗ trợ duyệt ảnh trong dataset, chọn ảnh ngoài, xử lý Gaussian,
 Butterworth hoặc so sánh cả hai, và xem phổ tần số, đáp ứng, ảnh biên Otsu cùng
 các thống kê cho từng thuật toán. Tham số `R` dùng ánh xạ nửa-gain như trình
-chạy thực nghiệm; tham số `n` chỉ áp dụng cho Butterworth. Sau khi xử lý, dùng
-`Save Results · PNG` để lưu ảnh đầu ra, `Export Statistics · CSV` để xuất các
-chỉ số, hoặc `Run Dataset Experiments` để chạy 468 cấu hình trên 36 ảnh. Các
-lượt chạy từ GUI được lưu trong thư mục mới dưới
-`results/experiments/gui_runs/`, không ghi đè kết quả thực nghiệm hiện có.
+chạy thực nghiệm; tham số `n` chỉ áp dụng cho Butterworth.
+
+Trong phần `OPTIONAL PREPROCESSING`, bật/tắt tiền xử lý và chọn một phương pháp:
+Median Blur, Gaussian Blur không gian, Bilateral Filter, Brightness + Contrast,
+Gamma Correction hoặc CLAHE. Ảnh xám trước/sau được hiển thị cạnh nhau. Nút
+`Run processing` dùng trạng thái tiền xử lý hiện tại; `Compare Preprocessing`
+chạy OFF và ON trên cùng ảnh, thuật toán, `R`, `n`. Thống kê và biểu đồ được
+tách theo từng trạng thái.
+
+`Save Results · PNG` lưu các mảng ảnh thực tế theo thư mục
+`without_preprocessing/` hoặc `with_preprocessing/<method>_<parameters>/`.
+`Export Statistics · CSV` xuất mỗi thuật toán và trạng thái trên một dòng, kèm
+cấu hình tiền xử lý. Nút `Run Dataset Experiments` chạy 13 cấu hình bộ lọc trên
+36 ảnh ở cả hai trạng thái (936 lượt); kết quả mới được lưu trong thư mục con
+được tạo riêng dưới `results/experiments/gui_runs/`, không ghi đè kết quả thực
+nghiệm hiện có. Lệnh `python run_experiments.py` vẫn chạy baseline 468 lượt như
+trước.
+
+Các chỉ số giữ nguyên định nghĩa của trình chạy thực nghiệm: thời gian tính cho
+bộ lọc và hậu xử lý (không tính bước tiền xử lý), mật độ biên là tỷ lệ pixel
+trắng trong ảnh nhị phân Otsu, trung bình trị tuyệt đối và độ lệch chuẩn được
+tính từ đáp ứng thô có dấu.
 
 ## Các giai đoạn phát triển
 

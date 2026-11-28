@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from numbers import Integral, Real
 from pathlib import Path
+from typing import Mapping
 
 import cv2
 import numpy as np
@@ -17,6 +19,28 @@ _INTERPOLATION_METHODS = {
     cv2.INTER_AREA,
     cv2.INTER_LANCZOS4,
 }
+_PREPROCESSING_DEFAULTS: dict[str, dict[str, int | float]] = {
+    "none": {},
+    "median": {"kernel_size": 3},
+    "gaussian": {"kernel_size": 5, "sigma": 0.0},
+    "bilateral": {
+        "diameter": 9,
+        "sigma_color": 75.0,
+        "sigma_space": 75.0,
+    },
+    "brightness_contrast": {"brightness": 0.0, "contrast": 1.0},
+    "gamma": {"gamma": 1.0},
+    "clahe": {"clip_limit": 2.0, "tile_grid_size": 8},
+}
+
+
+@dataclass(frozen=True)
+class PreprocessingConfig:
+    """One explicitly selected optional preprocessing operation."""
+
+    enabled: bool = False
+    method: str = "none"
+    parameters: tuple[tuple[str, int | float], ...] = ()
 
 
 def _validate_image(image: np.ndarray) -> np.ndarray:
@@ -188,6 +212,170 @@ def adjust_contrast(image: np.ndarray, factor: Real) -> np.ndarray:
     contrast_factor = _validate_finite_number(factor, "factor", minimum=0)
     adjusted = (source.astype(np.float32) - 127.5) * contrast_factor + 127.5
     return np.clip(np.rint(adjusted), 0, 255).astype(np.uint8)
+
+
+def gamma_correction(image: np.ndarray, gamma: Real) -> np.ndarray:
+    """Apply a positive gamma curve through a uint8 lookup table."""
+    source = _validate_image(image)
+    gamma_value = _validate_finite_number(gamma, "gamma", minimum=0)
+    if gamma_value == 0:
+        raise ValueError("gamma must be greater than zero")
+    levels = np.arange(256, dtype=np.float64) / 255.0
+    lookup = np.rint(np.power(levels, gamma_value) * 255.0).astype(np.uint8)
+    return cv2.LUT(source, lookup)
+
+
+def clahe_equalization(
+    image: np.ndarray,
+    clip_limit: Real = 2.0,
+    tile_grid_size: tuple[int, int] = (8, 8),
+) -> np.ndarray:
+    """Enhance local grayscale contrast using CLAHE."""
+    source = _validate_image(image)
+    if source.ndim != 2:
+        raise ValueError("CLAHE requires a 2D grayscale image")
+    clip_value = _validate_finite_number(clip_limit, "clip_limit", minimum=0)
+    if clip_value == 0:
+        raise ValueError("clip_limit must be greater than zero")
+    if (
+        not isinstance(tile_grid_size, tuple)
+        or len(tile_grid_size) != 2
+        or any(
+            isinstance(value, bool) or not isinstance(value, Integral) or value <= 0
+            for value in tile_grid_size
+        )
+    ):
+        raise ValueError("tile_grid_size must be a pair of positive integers")
+    clahe = cv2.createCLAHE(
+        clipLimit=clip_value,
+        tileGridSize=tuple(int(value) for value in tile_grid_size),
+    )
+    return clahe.apply(source)
+
+
+def make_preprocessing_config(
+    enabled: bool,
+    method: str,
+    parameters: Mapping[str, object] | None = None,
+) -> PreprocessingConfig:
+    """Validate and normalize one method configuration with explicit defaults."""
+    if not isinstance(enabled, bool):
+        raise TypeError("enabled must be a bool")
+    if not isinstance(method, str) or method not in _PREPROCESSING_DEFAULTS:
+        raise ValueError(
+            "method must be one of: " + ", ".join(_PREPROCESSING_DEFAULTS)
+        )
+    if parameters is not None and not isinstance(parameters, Mapping):
+        raise TypeError("parameters must be a mapping or None")
+    supplied = dict(parameters or {})
+    defaults = _PREPROCESSING_DEFAULTS[method]
+    unknown = set(supplied) - set(defaults)
+    if unknown:
+        raise ValueError(
+            f"unsupported parameters for {method}: {', '.join(sorted(unknown))}"
+        )
+    if not enabled or method == "none":
+        return PreprocessingConfig()
+
+    effective = dict(defaults)
+    effective.update(supplied)
+    for name, value in tuple(effective.items()):
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise TypeError(f"{name} must be numeric")
+        try:
+            numeric_value = float(value)
+        except OverflowError as error:
+            raise ValueError(f"{name} must be finite") from error
+        if not np.isfinite(numeric_value):
+            raise ValueError(f"{name} must be finite")
+        if isinstance(defaults[name], int):
+            if not isinstance(value, Integral):
+                raise TypeError(f"{name} must be an integer")
+            effective[name] = int(value)
+        else:
+            effective[name] = numeric_value
+    if method in ("median", "gaussian") and (
+        effective["kernel_size"] < 1 or effective["kernel_size"] % 2 == 0
+    ):
+        raise ValueError("kernel_size must be a positive odd integer")
+    if method == "gaussian" and effective["sigma"] < 0:
+        raise ValueError("sigma must be at least zero")
+    if method == "bilateral":
+        if effective["diameter"] < 1:
+            raise ValueError("diameter must be a positive integer")
+        if effective["sigma_color"] <= 0 or effective["sigma_space"] <= 0:
+            raise ValueError("bilateral sigma values must be greater than zero")
+    if method == "brightness_contrast" and effective["contrast"] < 0:
+        raise ValueError("contrast must be at least zero")
+    if method == "gamma" and effective["gamma"] <= 0:
+        raise ValueError("gamma must be greater than zero")
+    if method == "clahe":
+        if effective["clip_limit"] <= 0:
+            raise ValueError("clip_limit must be greater than zero")
+        if effective["tile_grid_size"] <= 0:
+            raise ValueError("tile_grid_size must be a positive integer")
+    return PreprocessingConfig(
+        enabled=True,
+        method=method,
+        parameters=tuple(sorted(effective.items())),
+    )
+
+
+def normalize_preprocessing_config(
+    config: PreprocessingConfig | None,
+) -> PreprocessingConfig:
+    if config is None:
+        return PreprocessingConfig()
+    if not isinstance(config, PreprocessingConfig):
+        raise TypeError("config must be a PreprocessingConfig or None")
+    return make_preprocessing_config(
+        config.enabled,
+        config.method,
+        dict(config.parameters),
+    )
+
+
+def apply_preprocessing(
+    image: np.ndarray,
+    config: PreprocessingConfig | None = None,
+) -> np.ndarray:
+    """Apply the one configured optional operation without changing its input."""
+    source = _validate_image(image)
+    normalized = normalize_preprocessing_config(config)
+    if not normalized.enabled or normalized.method == "none":
+        return source.copy()
+
+    parameters = dict(normalized.parameters)
+    if normalized.method == "median":
+        return median_filter(source, int(parameters["kernel_size"]))
+    if normalized.method == "gaussian":
+        sigma = float(parameters["sigma"])
+        return gaussian_blur(
+            source,
+            int(parameters["kernel_size"]),
+            sigma_x=sigma,
+            sigma_y=sigma,
+        )
+    if normalized.method == "bilateral":
+        return bilateral_filter(
+            source,
+            diameter=int(parameters["diameter"]),
+            sigma_color=float(parameters["sigma_color"]),
+            sigma_space=float(parameters["sigma_space"]),
+        )
+    if normalized.method == "brightness_contrast":
+        brightened = adjust_brightness(source, float(parameters["brightness"]))
+        return adjust_contrast(brightened, float(parameters["contrast"]))
+    if normalized.method == "gamma":
+        return gamma_correction(source, float(parameters["gamma"]))
+    if normalized.method == "clahe":
+        grid_size = int(parameters["tile_grid_size"])
+        return clahe_equalization(
+            source,
+            clip_limit=float(parameters["clip_limit"]),
+            tile_grid_size=(grid_size, grid_size),
+        )
+    raise ValueError(f"unsupported preprocessing method: {normalized.method}")
 
 
 def to_grayscale(image: np.ndarray) -> np.ndarray:

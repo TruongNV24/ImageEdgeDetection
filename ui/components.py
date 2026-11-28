@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import customtkinter as ctk
@@ -30,6 +31,7 @@ ALGORITHM_COLORS = {
 def draw_metric_comparison(
     figure: Figure,
     results: Sequence[AlgorithmProcessingResult],
+    labels: Sequence[str] | None = None,
 ) -> tuple[Axes, ...]:
     """Render one bar per actual algorithm result in each metric chart."""
     figure.clear()
@@ -47,6 +49,13 @@ def draw_metric_comparison(
         )
         axes.set_axis_off()
         return (axes,)
+    display_labels = (
+        tuple(result.algorithm for result in results)
+        if labels is None
+        else tuple(labels)
+    )
+    if len(display_labels) != len(results):
+        raise ValueError("labels must match the number of results")
 
     chart_specs = (
         ("Processing time", "Seconds", "processing_time_seconds"),
@@ -60,19 +69,20 @@ def draw_metric_comparison(
     )
     axes_grid = figure.subplots(2, 2)
     axes = tuple(axes_grid.flat)
+    positions = np.arange(len(results))
+    legend_algorithms = tuple(dict.fromkeys(result.algorithm for result in results))
     for axis, (title, ylabel, attribute) in zip(axes, chart_specs):
         axis.set_facecolor(CARD)
         handles: list[Patch] = []
-        for result in results:
+        for position, result in zip(positions, results):
             value = float(getattr(result, attribute))
             color = ALGORITHM_COLORS[result.algorithm]
             bars = axis.bar(
-                result.algorithm,
+                position,
                 value,
                 color=color,
                 width=0.58,
             )
-            handles.append(Patch(color=color, label=result.algorithm))
             axis.annotate(
                 f"{value:.4g}",
                 (bars[0].get_x() + bars[0].get_width() / 2, value),
@@ -83,10 +93,17 @@ def draw_metric_comparison(
                 color=TEXT,
                 fontsize=8,
             )
+        handles.extend(
+            Patch(color=ALGORITHM_COLORS[algorithm], label=algorithm)
+            for algorithm in legend_algorithms
+        )
+        axis.set_xticks(positions)
+        axis.set_xticklabels(display_labels)
         axis.set_title(title, color=TEXT, fontsize=11, loc="left")
         axis.set_ylabel(ylabel, color=MUTED, fontsize=9)
-        axis.set_xlabel("Algorithm", color=MUTED, fontsize=9)
+        axis.set_xlabel("Processing configuration", color=MUTED, fontsize=9)
         axis.tick_params(colors=MUTED, labelsize=8)
+        axis.tick_params(axis="x", labelrotation=15)
         axis.grid(axis="y", color=BORDER, alpha=0.6, linewidth=0.7)
         axis.set_axisbelow(True)
         for spine in axis.spines.values():
@@ -207,8 +224,10 @@ class ImagePanel(ctk.CTkFrame):
         if not images:
             raise ValueError("at least one image is required")
         self.figure.clear()
+        columns = min(2, len(images))
+        rows = math.ceil(len(images) / columns)
         for index, (image, title) in enumerate(images, start=1):
-            axes = self.figure.add_subplot(1, len(images), index)
+            axes = self.figure.add_subplot(rows, columns, index)
             axes.set_facecolor(PLOT_BACKGROUND)
             axes.imshow(image, cmap=cmap, interpolation="nearest")
             axes.set_xticks([])
@@ -255,7 +274,9 @@ class ComparisonCharts(ctk.CTkFrame):
         self.canvas.draw_idle()
 
     def show_results(
-        self, results: Sequence[AlgorithmProcessingResult]
+        self,
+        results: Sequence[AlgorithmProcessingResult],
+        labels: Sequence[str] | None = None,
     ) -> None:
-        draw_metric_comparison(self.figure, results)
+        draw_metric_comparison(self.figure, results, labels=labels)
         self.canvas.draw_idle()

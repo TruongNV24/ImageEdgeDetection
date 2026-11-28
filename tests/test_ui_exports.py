@@ -1,11 +1,17 @@
 import csv
+import json
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from ui.exports import CSV_FIELDS, export_processing_csv, save_processing_images
-from ui.processing import ImageProcessingResult, process_image
+from algorithms.preprocessing import make_preprocessing_config
+from ui.processing import (
+    ImageProcessingResult,
+    compare_preprocessing,
+    process_image,
+)
 
 
 @pytest.fixture
@@ -33,7 +39,7 @@ def test_png_export_writes_actual_arrays_for_both_algorithms(
         tmp_path,
     )
 
-    assert len(paths) == 10
+    assert len(paths) == 12
     assert all(path.exists() and path.suffix == ".png" for path in paths)
     for path in paths:
         with Image.open(path) as saved:
@@ -42,9 +48,10 @@ def test_png_export_writes_actual_arrays_for_both_algorithms(
         assert pixels.shape == (512, 512)
 
     gaussian = comparison_result.algorithm_results[0]
-    original_path = tmp_path / "sample_gaussian_original_grayscale.png"
-    response_path = tmp_path / "sample_gaussian_high_pass_response.png"
-    edge_path = tmp_path / "sample_gaussian_binary_edges.png"
+    output_directory = tmp_path / "without_preprocessing" / "sample"
+    original_path = output_directory / "sample_gaussian_original_grayscale.png"
+    response_path = output_directory / "sample_gaussian_high_pass_response.png"
+    edge_path = output_directory / "sample_gaussian_binary_edges.png"
     with Image.open(original_path) as saved:
         np.testing.assert_array_equal(saved, comparison_result.grayscale_image)
     with Image.open(response_path) as saved:
@@ -66,6 +73,51 @@ def test_png_export_requires_explicit_overwrite_confirmation(
         save_processing_images(comparison_result, "sample.png", tmp_path)
 
     assert paths[0].read_bytes() == original_bytes
+
+
+def test_off_on_export_keeps_states_separate_and_records_parameters(
+    tmp_path,
+) -> None:
+    pixels = np.zeros((31, 47), dtype=np.uint8)
+    pixels[:, 20:25] = 235
+    config = make_preprocessing_config(True, "gamma", {"gamma": 0.7})
+    result = compare_preprocessing(
+        Image.fromarray(pixels),
+        "sample.png",
+        "external",
+        "Gaussian",
+        60,
+        2,
+        config,
+    )
+
+    paths = save_processing_images(result, "sample.png", tmp_path)
+
+    assert len(paths) == 12
+    off_paths = [path for path in paths if "without_preprocessing" in path.parts]
+    on_paths = [path for path in paths if "with_preprocessing" in path.parts]
+    assert len(off_paths) == len(on_paths) == 6
+    saved_preprocessed = next(
+        path for path in on_paths if path.name.endswith("_preprocessed_grayscale.png")
+    )
+    with Image.open(saved_preprocessed) as saved:
+        np.testing.assert_array_equal(
+            saved,
+            result.with_preprocessing.preprocessed_grayscale_image,
+        )
+
+    csv_path = export_processing_csv(
+        result,
+        "sample.png",
+        tmp_path / "comparison.csv",
+    )
+    with csv_path.open(newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    assert len(rows) == 2
+    assert [row["preprocessing_enabled"] for row in rows] == ["false", "true"]
+    assert rows[1]["preprocessing_method"] == "gamma"
+    assert json.loads(rows[1]["preprocessing_parameters"]) == {"gamma": 0.7}
+    assert json.loads(rows[0]["preprocessing_parameters"]) == {}
 
 
 def test_png_export_rejects_missing_output_directory(
@@ -95,10 +147,13 @@ def test_csv_export_has_expected_fields_and_compare_rows(
         rows = list(reader)
         assert tuple(reader.fieldnames or ()) == CSV_FIELDS
 
-    assert path.read_bytes().startswith(b"input_image_filename,")
+    assert path.read_bytes().startswith(b"input_image_filename,preprocessing_enabled,")
     assert len(rows) == 2
     assert [row["algorithm"] for row in rows] == ["Gaussian", "Butterworth"]
     assert all(row["input_image_filename"] == "ảnh sample.png" for row in rows)
+    assert all(row["preprocessing_enabled"] == "false" for row in rows)
+    assert all(row["preprocessing_method"] == "none" for row in rows)
+    assert all(row["preprocessing_parameters"] == "{}" for row in rows)
     gaussian, butterworth = comparison_result.algorithm_results
     assert rows[0]["butterworth_order_n"] == ""
     assert float(rows[0]["cutoff_radius_R"]) == gaussian.radius
