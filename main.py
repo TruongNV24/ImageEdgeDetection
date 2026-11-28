@@ -1,1 +1,7 @@
-"""Entry point reserved for later project stages."""
+"""Launch the ImageEdgeDetection desktop application."""
+
+from ui.app import run
+
+
+if __name__ == "__main__":
+    run()

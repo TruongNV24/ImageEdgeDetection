@@ -16,7 +16,7 @@ Dự án bài tập lớn môn Xử lý ảnh số, tập trung xây dựng và 
 - OpenCV: đọc ảnh và tiền xử lý ảnh
 - Matplotlib: hiển thị ảnh và biểu đồ
 - Pillow: hỗ trợ xử lý ảnh
-- Tkinter hoặc PyQt5: giao diện người dùng ở giai đoạn sau
+- CustomTkinter và Tkinter: giao diện desktop
 
 ## Cấu trúc dự án
 
@@ -102,6 +102,18 @@ Kiểm tra các thư viện đã cài:
 python -c "import numpy, cv2, matplotlib, PIL; print('Các thư viện đã sẵn sàng')"
 ```
 
+## Chạy giao diện desktop (Stage 1)
+
+Từ thư mục gốc của dự án, chạy:
+
+```powershell
+python main.py
+```
+
+Giao diện Stage 1 hỗ trợ duyệt và xem trước ảnh trong dataset, chọn ảnh ngoài,
+điều chỉnh các tham số giao diện và xem trước bố cục workspace. Tích hợp thuật
+toán xử lý sẽ được thực hiện ở giai đoạn tiếp theo.
+
 ## Các giai đoạn phát triển
 
 1. Khởi tạo dự án và môi trường.
@@ -111,4 +123,4 @@ python -c "import numpy, cv2, matplotlib, PIL; print('Các thư viện đã sẵ
 5. Cài đặt bộ lọc thông cao Butterworth.
 6. Kết hợp thuật toán và hiển thị kết quả.
 7. Thực nghiệm, đánh giá và so sánh.
-8. Xây dựng giao diện và hoàn thiện dự án.
+8. Xây dựng GUI desktop (Stage 1) và tích hợp xử lý ở các giai đoạn tiếp theo.

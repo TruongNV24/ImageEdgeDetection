@@ -1,0 +1,812 @@
+"""CustomTkinter desktop application for exploring edge-detection inputs."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from tkinter import StringVar, filedialog
+
+import customtkinter as ctk
+import cv2
+from PIL import Image, ImageOps
+
+from ui.components import ACCENT, BACKGROUND, BORDER, CARD, MUTED, TEXT, ImagePanel
+from ui.dataset import CATEGORIES, DatasetSnapshot, discover_dataset, load_rgb_image
+
+PAGE_BACKGROUND = "#15181f"
+SELECTED = "#202d34"
+SUPPORTED_FILE_TYPES = (
+    ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
+    ("All files", "*.*"),
+)
+
+
+class ImageEdgeDetectionApp:
+    """Application window and Stage 1 navigation, controls, and previews."""
+
+    def __init__(self) -> None:
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.root = ctk.CTk()
+        self.root.title("ImageEdgeDetection | Scientific Image Studio")
+        self.root.geometry("1440x960")
+        self.root.minsize(1120, 740)
+        self.root.configure(fg_color=BACKGROUND)
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+
+        self.snapshot: DatasetSnapshot = discover_dataset()
+        self.current_page = "processing"
+        self.selected_image_path: Path | None = None
+        self.selected_image: Image.Image | None = None
+        self.selected_algorithm = "Gaussian"
+        self.cutoff_radius = 60.0
+        self.butterworth_order = 2
+        self.thumbnail_cards: dict[Path, ctk.CTkFrame] = {}
+        self.thumbnail_images: list[ctk.CTkImage] = []
+        self.original_panel: ImagePanel | None = None
+        self.status_var = StringVar(value="Choose a dataset image or open a file.")
+        self.cutoff_text = StringVar(value="60")
+        self.order_text = StringVar(value="2")
+
+        self._build_sidebar()
+        self._build_content()
+        self._show_page("processing")
+
+    def _build_sidebar(self) -> None:
+        sidebar = ctk.CTkFrame(
+            self.root,
+            width=264,
+            fg_color="#161920",
+            corner_radius=0,
+            border_color=BORDER,
+            border_width=0,
+        )
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(17, weight=1)
+
+        brand = ctk.CTkFrame(sidebar, fg_color="transparent")
+        brand.grid(row=0, column=0, sticky="ew", padx=22, pady=(27, 24))
+        ctk.CTkLabel(
+            brand,
+            text="IE",
+            width=38,
+            height=38,
+            corner_radius=10,
+            fg_color="#203d3b",
+            text_color=ACCENT,
+            font=ctk.CTkFont(size=15, weight="bold"),
+        ).pack(side="left", padx=(0, 11))
+        brand_copy = ctk.CTkFrame(brand, fg_color="transparent")
+        brand_copy.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            brand_copy,
+            text="ImageEdge",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=17, weight="bold"),
+            anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            brand_copy,
+            text="SCIENTIFIC IMAGE STUDIO",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=9, weight="bold"),
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        ctk.CTkLabel(
+            sidebar,
+            text="WORKSPACE",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=1, column=0, sticky="ew", padx=22, pady=(0, 8))
+        self.dataset_nav = self._nav_button(
+            sidebar, "Dataset Explorer", lambda: self._show_page("dataset")
+        )
+        self.dataset_nav.grid(row=2, column=0, sticky="ew", padx=12, pady=3)
+        self.processing_nav = self._nav_button(
+            sidebar, "Image Processing", lambda: self._show_page("processing")
+        )
+        self.processing_nav.grid(row=3, column=0, sticky="ew", padx=12, pady=3)
+
+        ctk.CTkFrame(sidebar, height=1, fg_color=BORDER).grid(
+            row=4, column=0, sticky="ew", padx=18, pady=17
+        )
+        ctk.CTkLabel(
+            sidebar,
+            text="INPUT IMAGE",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=5, column=0, sticky="ew", padx=22, pady=(0, 8))
+        ctk.CTkButton(
+            sidebar,
+            text="＋   Choose image",
+            anchor="w",
+            height=38,
+            fg_color="#232731",
+            hover_color="#2b303b",
+            border_color=BORDER,
+            border_width=1,
+            text_color=TEXT,
+            command=self._choose_external_image,
+        ).grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 5))
+        ctk.CTkLabel(
+            sidebar,
+            text="Or select a thumbnail in Dataset Explorer",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10),
+            wraplength=220,
+            justify="left",
+        ).grid(row=7, column=0, sticky="ew", padx=22, pady=(0, 5))
+
+        ctk.CTkFrame(sidebar, height=1, fg_color=BORDER).grid(
+            row=8, column=0, sticky="ew", padx=18, pady=15
+        )
+        ctk.CTkLabel(
+            sidebar,
+            text="PROCESSING SETUP",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=9, column=0, sticky="ew", padx=22, pady=(0, 9))
+        ctk.CTkLabel(
+            sidebar,
+            text="Algorithm",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        ).grid(row=10, column=0, sticky="ew", padx=18, pady=(0, 6))
+        self.algorithm_selector = ctk.CTkSegmentedButton(
+            sidebar,
+            values=["Gaussian", "Butterworth", "Compare"],
+            command=self._on_algorithm_change,
+            selected_color="#28645d",
+            selected_hover_color="#31766d",
+            unselected_color="#232731",
+            unselected_hover_color="#2b303b",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            corner_radius=8,
+            height=34,
+        )
+        self.algorithm_selector.set(self.selected_algorithm)
+        self.algorithm_selector.grid(
+            row=11, column=0, sticky="ew", padx=16, pady=(0, 14)
+        )
+
+        self._build_parameter_controls(sidebar)
+
+    @staticmethod
+    def _nav_button(
+        master: ctk.CTkFrame, label: str, command: object
+    ) -> ctk.CTkButton:
+        return ctk.CTkButton(
+            master,
+            text=label,
+            anchor="w",
+            height=38,
+            fg_color="transparent",
+            hover_color="#222630",
+            text_color="#b7bdc8",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=command,
+        )
+
+    def _build_parameter_controls(self, sidebar: ctk.CTkFrame) -> None:
+        ctk.CTkLabel(
+            sidebar,
+            text="Cutoff radius  R",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        ).grid(row=12, column=0, sticky="ew", padx=18, pady=(0, 4))
+
+        cutoff_row = ctk.CTkFrame(sidebar, fg_color="transparent")
+        cutoff_row.grid(row=13, column=0, sticky="ew", padx=16)
+        cutoff_row.grid_columnconfigure(0, weight=1)
+        self.cutoff_slider = ctk.CTkSlider(
+            cutoff_row,
+            from_=1,
+            to=256,
+            number_of_steps=2550,
+            command=self._on_cutoff_slider,
+            progress_color=ACCENT,
+            button_color=ACCENT,
+            button_hover_color="#7cdbcf",
+            height=14,
+        )
+        self.cutoff_slider.set(self.cutoff_radius)
+        self.cutoff_slider.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        self.cutoff_entry = ctk.CTkEntry(
+            cutoff_row,
+            width=62,
+            height=30,
+            textvariable=self.cutoff_text,
+            justify="center",
+            border_color=BORDER,
+            fg_color="#20232b",
+            text_color=TEXT,
+        )
+        self.cutoff_entry.grid(row=0, column=1)
+        self.cutoff_entry.bind("<Return>", self._commit_cutoff)
+        self.cutoff_entry.bind("<FocusOut>", self._commit_cutoff)
+        ctk.CTkLabel(
+            cutoff_row,
+            text="1 – 256",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10),
+        ).grid(row=1, column=0, sticky="w", pady=(5, 0))
+
+        order_header = ctk.CTkFrame(sidebar, fg_color="transparent")
+        order_header.grid(row=14, column=0, sticky="ew", padx=18, pady=(13, 4))
+        order_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            order_header,
+            text="Butterworth order  n",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        self.order_entry = ctk.CTkEntry(
+            order_header,
+            width=48,
+            height=27,
+            textvariable=self.order_text,
+            justify="center",
+            border_color=BORDER,
+            fg_color="#20232b",
+            text_color=TEXT,
+        )
+        self.order_entry.grid(row=0, column=1)
+        self.order_entry.bind("<Return>", self._commit_order)
+        self.order_entry.bind("<FocusOut>", self._commit_order)
+        self.order_slider = ctk.CTkSlider(
+            sidebar,
+            from_=1,
+            to=10,
+            number_of_steps=9,
+            command=self._on_order_slider,
+            progress_color=ACCENT,
+            button_color=ACCENT,
+            button_hover_color="#7cdbcf",
+            height=14,
+        )
+        self.order_slider.set(self.butterworth_order)
+        self.order_slider.grid(row=15, column=0, sticky="ew", padx=18, pady=(2, 0))
+        ctk.CTkLabel(
+            sidebar,
+            text="Integer values 1 – 10",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10),
+            anchor="w",
+        ).grid(row=16, column=0, sticky="ew", padx=18, pady=(3, 0))
+        self._update_order_control_state()
+
+        ctk.CTkFrame(sidebar, fg_color="transparent").grid(
+            row=17, column=0, sticky="nsew"
+        )
+        self.run_button = ctk.CTkButton(
+            sidebar,
+            text="Run processing",
+            height=42,
+            fg_color="#317e73",
+            hover_color="#398f83",
+            text_color="#f5fffd",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._run_placeholder,
+        )
+        self.run_button.grid(row=18, column=0, sticky="ew", padx=16, pady=(4, 8))
+        ctk.CTkButton(
+            sidebar,
+            text="Reset",
+            height=34,
+            fg_color="transparent",
+            hover_color="#242832",
+            border_color=BORDER,
+            border_width=1,
+            text_color="#bdc2cc",
+            command=self._reset,
+        ).grid(row=19, column=0, sticky="ew", padx=16, pady=(0, 14))
+        ctk.CTkLabel(
+            sidebar,
+            text="STAGE 1  ·  INTERFACE PREVIEW",
+            text_color="#707784",
+            font=ctk.CTkFont(size=9, weight="bold"),
+        ).grid(row=20, column=0, sticky="w", padx=20, pady=(0, 17))
+
+    def _build_content(self) -> None:
+        content = ctk.CTkFrame(self.root, fg_color=PAGE_BACKGROUND, corner_radius=0)
+        content.grid(row=0, column=1, sticky="nsew")
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(1, weight=1)
+
+        header = ctk.CTkFrame(content, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=30, pady=(22, 12))
+        header.grid_columnconfigure(0, weight=1)
+        self.page_title = ctk.CTkLabel(
+            header,
+            text="Image Processing",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=23, weight="bold"),
+            anchor="w",
+        )
+        self.page_title.grid(row=0, column=0, sticky="w")
+        self.page_subtitle = ctk.CTkLabel(
+            header,
+            text="Frequency-domain edge detection workspace",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=12),
+            anchor="w",
+        )
+        self.page_subtitle.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.stage_badge = ctk.CTkLabel(
+            header,
+            text="STAGE 1 · UI PREVIEW",
+            width=145,
+            height=30,
+            fg_color="#202c31",
+            text_color=ACCENT,
+            corner_radius=12,
+            font=ctk.CTkFont(size=10, weight="bold"),
+        )
+        self.stage_badge.grid(row=0, column=1, rowspan=2, sticky="e")
+
+        self.page_container = ctk.CTkScrollableFrame(
+            content,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color="#333945",
+            scrollbar_button_hover_color="#49515f",
+        )
+        self.page_container.grid(row=1, column=0, sticky="nsew", padx=22, pady=(0, 5))
+        self.page_container.grid_columnconfigure(0, weight=1)
+        status_bar = ctk.CTkFrame(
+            content,
+            fg_color="#171a21",
+            height=35,
+            corner_radius=0,
+        )
+        status_bar.grid(row=2, column=0, sticky="ew")
+        status_bar.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            status_bar,
+            textvariable=self.status_var,
+            text_color="#aab1bd",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=22, pady=8)
+        ctk.CTkLabel(
+            status_bar,
+            text="ALGORITHM INTEGRATION NOT ENABLED",
+            text_color="#818896",
+            font=ctk.CTkFont(size=9, weight="bold"),
+        ).grid(row=0, column=1, sticky="e", padx=22)
+
+    def _show_page(self, page: str) -> None:
+        self.current_page = page
+        for child in self.page_container.winfo_children():
+            child.destroy()
+
+        dataset_selected = page == "dataset"
+        self.dataset_nav.configure(
+            fg_color="#203b39" if dataset_selected else "transparent",
+            text_color=ACCENT if dataset_selected else "#b7bdc8",
+        )
+        self.processing_nav.configure(
+            fg_color="#203b39" if not dataset_selected else "transparent",
+            text_color=ACCENT if not dataset_selected else "#b7bdc8",
+        )
+        if dataset_selected:
+            self.page_title.configure(text="Dataset Explorer")
+            self.page_subtitle.configure(
+                text="Browse and select images from the local project dataset"
+            )
+            self._build_dataset_page()
+        else:
+            self.page_title.configure(text="Image Processing")
+            self.page_subtitle.configure(
+                text="Frequency-domain edge detection workspace"
+            )
+            self._build_processing_page()
+
+    def _build_dataset_page(self) -> None:
+        frame = self.page_container
+        frame.grid_columnconfigure(0, weight=1)
+        summary = ctk.CTkFrame(frame, fg_color=CARD, corner_radius=10)
+        summary.grid(row=0, column=0, sticky="ew", padx=3, pady=(3, 17))
+        summary.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            summary,
+            text=f"{self.snapshot.total_images} images discovered",
+            text_color=TEXT,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=16, pady=(13, 2))
+        ctk.CTkLabel(
+            summary,
+            text=(
+                f"{len(CATEGORIES) - len(self.snapshot.missing_categories)} of "
+                f"{len(CATEGORIES)} categories available · "
+                f"{self.snapshot.root}"
+            ),
+            text_color=MUTED,
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 12))
+
+        if self.snapshot.missing_categories:
+            ctk.CTkLabel(
+                frame,
+                text=(
+                    "Missing dataset folders: "
+                    + ", ".join(self.snapshot.missing_categories)
+                ),
+                text_color="#e6bf77",
+                font=ctk.CTkFont(size=11),
+                anchor="w",
+                wraplength=880,
+            ).grid(row=1, column=0, sticky="ew", padx=5, pady=(0, 12))
+
+        start_row = 2 if self.snapshot.missing_categories else 1
+        self.thumbnail_cards.clear()
+        self.thumbnail_images.clear()
+        for category_index, category in enumerate(CATEGORIES):
+            images = self.snapshot.images_by_category[category]
+            row = start_row + category_index
+            category_card = ctk.CTkFrame(
+                frame,
+                fg_color=CARD,
+                corner_radius=10,
+                border_color=BORDER,
+                border_width=1,
+            )
+            category_card.grid(
+                row=row, column=0, sticky="ew", padx=3, pady=(0, 14)
+            )
+            for column in range(3):
+                category_card.grid_columnconfigure(column, weight=1)
+            title = category.replace("_", " ").title()
+            ctk.CTkLabel(
+                category_card,
+                text=title,
+                text_color=TEXT,
+                font=ctk.CTkFont(size=14, weight="bold"),
+                anchor="w",
+            ).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+            ctk.CTkLabel(
+                category_card,
+                text=f"{len(images)} images",
+                text_color=MUTED,
+                font=ctk.CTkFont(size=11),
+            ).grid(row=0, column=2, sticky="e", padx=14, pady=(12, 8))
+
+            for image_index, path in enumerate(images):
+                self._create_thumbnail(category_card, path, image_index)
+
+            if not images:
+                ctk.CTkLabel(
+                    category_card,
+                    text="No supported image files found in this category.",
+                    text_color=MUTED,
+                    font=ctk.CTkFont(size=11),
+                    anchor="w",
+                ).grid(row=1, column=0, columnspan=3, sticky="ew", padx=14, pady=10)
+
+        ctk.CTkLabel(
+            frame,
+            text="Select a thumbnail to preview it in the processing workspace.",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+        ).grid(row=start_row + len(CATEGORIES), column=0, sticky="w", padx=5, pady=2)
+
+    def _create_thumbnail(
+        self, parent: ctk.CTkFrame, path: Path, image_index: int
+    ) -> None:
+        row = image_index // 3 + 1
+        column = image_index % 3
+        is_selected = self.selected_image_path == path
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=SELECTED if is_selected else "#1c2028",
+            border_color=ACCENT if is_selected else BORDER,
+            border_width=2 if is_selected else 1,
+            corner_radius=8,
+        )
+        card.grid(row=row, column=column, sticky="nsew", padx=8, pady=7)
+        self.thumbnail_cards[path] = card
+        try:
+            image = load_rgb_image(path)
+            preview = ImageOps.pad(
+                image, (148, 92), color="#14171d", centering=(0.5, 0.5)
+            )
+            thumbnail = ctk.CTkImage(
+                light_image=preview,
+                dark_image=preview,
+                size=(148, 92),
+            )
+            self.thumbnail_images.append(thumbnail)
+            thumbnail_button = ctk.CTkButton(
+                card,
+                text="",
+                image=thumbnail,
+                width=148,
+                height=92,
+                fg_color="#14171d",
+                hover_color="#252a33",
+                corner_radius=6,
+                command=lambda selected_path=path: self._select_dataset_image(
+                    selected_path
+                ),
+            )
+            thumbnail_button.grid(row=0, column=0, sticky="ew", padx=7, pady=(7, 5))
+            filename = path.name
+        except (OSError, ValueError, cv2.error) as error:
+            ctk.CTkLabel(
+                card,
+                text="Preview unavailable",
+                width=148,
+                height=92,
+                fg_color="#29232a",
+                text_color="#d4a0a9",
+                font=ctk.CTkFont(size=10),
+                wraplength=130,
+            ).grid(row=0, column=0, sticky="ew", padx=7, pady=(7, 5))
+            filename = f"{path.name} · unreadable"
+            self.status_var.set(f"Could not preview {path.name}: {error}")
+
+        ctk.CTkLabel(
+            card,
+            text=filename,
+            text_color=TEXT if not filename.endswith("unreadable") else "#d4a0a9",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+            wraplength=175,
+        ).grid(row=1, column=0, sticky="ew", padx=9, pady=(1, 0))
+        ctk.CTkLabel(
+            card,
+            text=path.parent.name.replace("_", " ").title(),
+            text_color=MUTED,
+            font=ctk.CTkFont(size=9),
+            anchor="w",
+        ).grid(row=2, column=0, sticky="ew", padx=9, pady=(0, 7))
+
+    def _build_processing_page(self) -> None:
+        frame = self.page_container
+        for column in range(3):
+            frame.grid_columnconfigure(column, weight=1, uniform="result_panels")
+        ctk.CTkLabel(
+            frame,
+            text="FREQUENCY-DOMAIN WORKSPACE",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(1, 9))
+
+        panel_specs = (
+            ("Original Image", "Select an image to preview the source."),
+            ("Fourier Magnitude Spectrum", "Spectrum preview will appear after processing."),
+            ("Filtered Frequency Spectrum", "Filtered spectrum is not available in Stage 1."),
+            ("High-Pass Filter Response", "Filter response is not available in Stage 1."),
+            ("Final Binary Edge Image", "Edge output is not available in Stage 1."),
+        )
+        self.original_panel = None
+        for index, (title, empty_message) in enumerate(panel_specs):
+            panel = ImagePanel(frame, title, empty_message)
+            row, column = divmod(index, 3)
+            panel.grid(
+                row=row + 1,
+                column=column,
+                sticky="nsew",
+                padx=4,
+                pady=(0, 10),
+            )
+            if index == 0:
+                self.original_panel = panel
+                if self.selected_image is not None and self.selected_image_path is not None:
+                    height, width = self.selected_image.height, self.selected_image.width
+                    panel.show_image(
+                        self.selected_image,
+                        f"{width} × {height}",
+                    )
+
+        ctk.CTkLabel(
+            frame,
+            text="COMPARISON WORKSPACE",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
+        comparison_specs = (
+            ("Original", "Select an image to prepare a comparison."),
+            ("Gaussian result", "Available after algorithm integration."),
+            ("Butterworth result", "Available after algorithm integration."),
+            ("Gaussian binary edges", "Available after algorithm integration."),
+            ("Butterworth binary edges", "Available after algorithm integration."),
+        )
+        for index, (title, empty_message) in enumerate(comparison_specs):
+            panel = ImagePanel(
+                frame,
+                title,
+                empty_message,
+                image_size=(2.8, 1.8),
+            )
+            row, column = divmod(index, 3)
+            panel.grid(
+                row=row + 4,
+                column=column,
+                sticky="nsew",
+                padx=4,
+                pady=(0, 10),
+            )
+            if index == 0 and self.selected_image is not None:
+                panel.show_image(self.selected_image)
+
+        self._build_statistics(frame, row=6)
+
+    @staticmethod
+    def _build_statistics(frame: ctk.CTkFrame, row: int) -> None:
+        ctk.CTkLabel(
+            frame,
+            text="PROCESSING STATISTICS",
+            text_color=MUTED,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="w",
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
+        stats = ctk.CTkFrame(
+            frame,
+            fg_color=CARD,
+            corner_radius=10,
+            border_color=BORDER,
+            border_width=1,
+        )
+        stats.grid(row=row + 1, column=0, columnspan=3, sticky="ew", padx=4)
+        for column in range(4):
+            stats.grid_columnconfigure(column, weight=1)
+        labels = (
+            "Processing time",
+            "Edge density",
+            "Mean absolute response",
+            "Response standard deviation",
+        )
+        for column, label in enumerate(labels):
+            cell = ctk.CTkFrame(stats, fg_color="transparent")
+            cell.grid(row=0, column=column, sticky="ew", padx=12, pady=13)
+            ctk.CTkLabel(
+                cell,
+                text=label,
+                text_color=MUTED,
+                font=ctk.CTkFont(size=10),
+                anchor="w",
+                wraplength=150,
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                cell,
+                text="—",
+                text_color="#cbd0d9",
+                font=ctk.CTkFont(size=22, weight="bold"),
+                anchor="w",
+            ).pack(anchor="w", pady=(5, 0))
+            ctk.CTkLabel(
+                cell,
+                text="Will appear after processing",
+                text_color="#747b88",
+                font=ctk.CTkFont(size=9),
+                anchor="w",
+                wraplength=155,
+            ).pack(anchor="w")
+
+    def _select_dataset_image(self, path: Path) -> None:
+        try:
+            image = load_rgb_image(path)
+        except (OSError, ValueError, cv2.error) as error:
+            self.status_var.set(f"Could not open {path.name}: {error}")
+            return
+        self._set_selected_image(path, image)
+
+    def _choose_external_image(self) -> None:
+        selected_path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Choose an image",
+            filetypes=SUPPORTED_FILE_TYPES,
+        )
+        if not selected_path:
+            return
+        path = Path(selected_path)
+        try:
+            image = load_rgb_image(path)
+        except (OSError, ValueError, cv2.error) as error:
+            self.status_var.set(f"Could not open {path.name}: {error}")
+            return
+        self._set_selected_image(path, image)
+
+    def _set_selected_image(self, path: Path, image: Image.Image) -> None:
+        self.selected_image_path = path
+        self.selected_image = image
+        height, width = image.height, image.width
+        self.status_var.set(f"Selected {path.name} · {width} × {height} px")
+        if self.current_page == "dataset":
+            self._show_page("processing")
+        else:
+            self._show_page(self.current_page)
+
+    def _on_algorithm_change(self, algorithm: str) -> None:
+        self.selected_algorithm = algorithm
+        self._update_order_control_state()
+
+    def _update_order_control_state(self) -> None:
+        enabled = self.selected_algorithm != "Gaussian"
+        state = "normal" if enabled else "disabled"
+        self.order_slider.configure(state=state)
+        self.order_entry.configure(state=state)
+
+    def _on_cutoff_slider(self, value: float) -> None:
+        self.cutoff_radius = float(value)
+        self.cutoff_text.set(f"{self.cutoff_radius:g}")
+
+    def _commit_cutoff(self, _event: object = None) -> None:
+        try:
+            value = round(float(self.cutoff_text.get()), 1)
+            if not math.isfinite(value) or not 1 <= value <= 256:
+                raise ValueError
+        except ValueError:
+            self.cutoff_text.set(f"{self.cutoff_radius:g}")
+            self.status_var.set("Cutoff radius R must be a number from 1 to 256.")
+            return
+        self.cutoff_radius = value
+        self.cutoff_slider.set(value)
+        self.cutoff_text.set(f"{value:g}")
+
+    def _on_order_slider(self, value: float) -> None:
+        self.butterworth_order = int(round(value))
+        self.order_text.set(str(self.butterworth_order))
+
+    def _commit_order(self, _event: object = None) -> None:
+        value_text = self.order_text.get()
+        try:
+            value = int(value_text)
+            if str(value) != value_text.strip() or not 1 <= value <= 10:
+                raise ValueError
+        except ValueError:
+            self.order_text.set(str(self.butterworth_order))
+            self.status_var.set("Butterworth order n must be an integer from 1 to 10.")
+            return
+        self.butterworth_order = value
+        self.order_slider.set(value)
+        self.order_text.set(str(value))
+
+    def _run_placeholder(self) -> None:
+        self.status_var.set(
+            "Processing is not implemented in Stage 1. The workspace is ready for integration."
+        )
+
+    def _reset(self) -> None:
+        self.selected_algorithm = "Gaussian"
+        self.algorithm_selector.set(self.selected_algorithm)
+        self._update_order_control_state()
+        self.cutoff_radius = 60.0
+        self.butterworth_order = 2
+        self.cutoff_text.set("60")
+        self.order_text.set("2")
+        self.cutoff_slider.set(self.cutoff_radius)
+        self.order_slider.set(self.butterworth_order)
+        self.selected_image_path = None
+        self.selected_image = None
+        self.status_var.set("Parameters and selected image reset.")
+        if self.current_page == "dataset":
+            self._show_page("dataset")
+        elif self.current_page == "processing":
+            self._show_page("processing")
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def run() -> None:
+    """Create and run the desktop application."""
+    ImageEdgeDetectionApp().run()
