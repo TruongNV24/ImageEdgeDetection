@@ -1,0 +1,188 @@
+import math
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from algorithms.butterworth import process_butterworth as run_butterworth
+from algorithms.gaussian import process_gaussian as run_gaussian
+from ui import processing
+from ui.processing import process_image
+
+
+def _sample_image() -> Image.Image:
+    x = np.arange(48, dtype=np.uint8)[None, :] * 5
+    y = np.arange(36, dtype=np.uint8)[:, None] * 7
+    red = np.broadcast_to(x, (36, 48))
+    green = np.broadcast_to(y, (36, 48))
+    blue = (red // 2 + green // 2).astype(np.uint8)
+    return Image.fromarray(np.stack((red, green, blue), axis=2))
+
+
+def _result(algorithm: str, radius: float = 60, order: int = 2):
+    return process_image(
+        _sample_image(),
+        "sample.png",
+        "clear_edges",
+        algorithm,  # type: ignore[arg-type]
+        radius,
+        order,
+    )
+
+
+def test_gaussian_mode_uses_real_filter_and_experiment_cutoff_mapping() -> None:
+    output = _result("Gaussian", radius=60, order=1)
+    result = output.algorithm_results[0]
+    expected_d0 = 60 / math.sqrt(2 * math.log(2))
+    expected = run_gaussian(output.grayscale_image, expected_d0)
+
+    assert output.algorithm_mode == "Gaussian"
+    assert output.grayscale_image.shape == (512, 512)
+    assert result.actual_D0 == pytest.approx(expected_d0)
+    np.testing.assert_allclose(
+        result.postprocessed.raw_response, expected["result_image"]
+    )
+    np.testing.assert_allclose(result.filter_response, expected["gaussian_mask"])
+
+
+def test_fractional_radius_is_preserved_in_gaussian_cutoff_mapping() -> None:
+    output = _result("Gaussian", radius=60.5)
+    result = output.algorithm_results[0]
+
+    assert result.radius == 60.5
+    assert result.actual_D0 == pytest.approx(
+        60.5 / math.sqrt(2 * math.log(2))
+    )
+
+
+def test_butterworth_mode_uses_radius_and_order() -> None:
+    output = _result("Butterworth", radius=42, order=3)
+    result = output.algorithm_results[0]
+    expected = run_butterworth(output.grayscale_image, 42, 3)
+
+    assert result.actual_D0 == 42
+    assert result.order_n == 3
+    np.testing.assert_allclose(
+        result.postprocessed.raw_response, expected["result_image"]
+    )
+    np.testing.assert_allclose(
+        result.filter_response, expected["butterworth_mask"]
+    )
+
+
+def test_compare_processes_the_same_preprocessed_array_with_both_algorithms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_inputs: list[np.ndarray] = []
+    original_gaussian = processing.process_gaussian
+    original_butterworth = processing.process_butterworth
+
+    def capture_gaussian(image: np.ndarray, cutoff: float):
+        image_inputs.append(image)
+        return original_gaussian(image, cutoff)
+
+    def capture_butterworth(image: np.ndarray, cutoff: float, order: int):
+        image_inputs.append(image)
+        return original_butterworth(image, cutoff, order)
+
+    monkeypatch.setattr(processing, "process_gaussian", capture_gaussian)
+    monkeypatch.setattr(processing, "process_butterworth", capture_butterworth)
+
+    output = _result("Compare", radius=60, order=4)
+
+    assert [result.algorithm for result in output.algorithm_results] == [
+        "Gaussian",
+        "Butterworth",
+    ]
+    assert len(image_inputs) == 2
+    assert image_inputs[0] is image_inputs[1] is output.grayscale_image
+
+
+@pytest.mark.parametrize("algorithm", ["Gaussian", "Butterworth"])
+def test_cutoff_radius_changes_the_actual_filter(algorithm: str) -> None:
+    lower = _result(algorithm, radius=30).algorithm_results[0]
+    higher = _result(algorithm, radius=90).algorithm_results[0]
+
+    assert lower.actual_D0 != higher.actual_D0
+    assert not np.array_equal(lower.filter_response, higher.filter_response)
+
+
+def test_butterworth_order_changes_results_and_gaussian_ignores_order() -> None:
+    first_order = _result("Butterworth", order=1).algorithm_results[0]
+    fourth_order = _result("Butterworth", order=4).algorithm_results[0]
+    gaussian_order_one = _result("Gaussian", order=1).algorithm_results[0]
+    gaussian_order_four = _result("Gaussian", order=4).algorithm_results[0]
+
+    assert not np.array_equal(first_order.filter_response, fourth_order.filter_response)
+    np.testing.assert_array_equal(
+        gaussian_order_one.filter_response, gaussian_order_four.filter_response
+    )
+    np.testing.assert_array_equal(
+        gaussian_order_one.postprocessed.raw_response,
+        gaussian_order_four.postprocessed.raw_response,
+    )
+
+
+def test_binary_maps_and_statistics_match_actual_signed_response() -> None:
+    result = _result("Butterworth", radius=50, order=2).algorithm_results[0]
+    raw_response = result.postprocessed.raw_response
+    edge_map = result.postprocessed.edge_map
+
+    assert set(np.unique(edge_map)).issubset({0, 255})
+    assert result.processing_time_seconds >= 0
+    assert result.edge_density_percent == pytest.approx(
+        np.count_nonzero(edge_map) * 100.0 / edge_map.size
+    )
+    assert result.mean_absolute_response == pytest.approx(
+        np.mean(np.abs(raw_response))
+    )
+    assert result.response_standard_deviation == pytest.approx(np.std(raw_response))
+
+
+def test_constant_image_produces_finite_zero_safe_outputs() -> None:
+    image = Image.new("RGB", (37, 19), color=(83, 83, 83))
+
+    output = process_image(image, "constant.png", "external", "Gaussian", 60)
+    result = output.algorithm_results[0]
+
+    assert np.all(np.isfinite(result.postprocessed.raw_response))
+    assert np.all(np.isfinite(result.postprocessed.normalized_response))
+    assert set(np.unique(result.postprocessed.edge_map)).issubset({0, 255})
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "radius", "order", "error"),
+    [
+        ("invalid", 60, 2, ValueError),
+        ("Gaussian", 0, 2, ValueError),
+        ("Gaussian", float("nan"), 2, ValueError),
+        ("Butterworth", 60, 0, ValueError),
+        ("Compare", 60, 1.5, TypeError),
+    ],
+)
+def test_invalid_algorithm_parameters_fail_explicitly(
+    algorithm: str,
+    radius: float,
+    order: int,
+    error: type[Exception],
+) -> None:
+    with pytest.raises(error):
+        process_image(
+            _sample_image(),
+            "sample.png",
+            "external",
+            algorithm,  # type: ignore[arg-type]
+            radius,
+            order,
+        )
+
+
+def test_non_pillow_input_is_rejected() -> None:
+    with pytest.raises(TypeError, match="Pillow Image"):
+        process_image(
+            None,  # type: ignore[arg-type]
+            "sample.png",
+            "external",
+            "Gaussian",
+            60,
+        )

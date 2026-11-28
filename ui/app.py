@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
+from threading import Thread
 from tkinter import StringVar, filedialog
+from typing import cast
 
 import customtkinter as ctk
 import cv2
@@ -12,9 +15,15 @@ from PIL import Image, ImageOps
 
 from ui.components import ACCENT, BACKGROUND, BORDER, CARD, MUTED, TEXT, ImagePanel
 from ui.dataset import CATEGORIES, DatasetSnapshot, discover_dataset, load_rgb_image
+from ui.processing import (
+    AlgorithmMode,
+    ImageProcessingResult,
+    process_image,
+)
 
 PAGE_BACKGROUND = "#15181f"
 SELECTED = "#202d34"
+LOGGER = logging.getLogger(__name__)
 SUPPORTED_FILE_TYPES = (
     ("Image files", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
     ("All files", "*.*"),
@@ -22,7 +31,7 @@ SUPPORTED_FILE_TYPES = (
 
 
 class ImageEdgeDetectionApp:
-    """Application window and Stage 1 navigation, controls, and previews."""
+    """Application window, navigation, controls, and image processing."""
 
     def __init__(self) -> None:
         ctk.set_appearance_mode("dark")
@@ -40,12 +49,19 @@ class ImageEdgeDetectionApp:
         self.current_page = "processing"
         self.selected_image_path: Path | None = None
         self.selected_image: Image.Image | None = None
-        self.selected_algorithm = "Gaussian"
+        self.selected_algorithm: AlgorithmMode = "Gaussian"
         self.cutoff_radius = 60.0
         self.butterworth_order = 2
         self.thumbnail_cards: dict[Path, ctk.CTkFrame] = {}
         self.thumbnail_images: list[ctk.CTkImage] = []
         self.original_panel: ImagePanel | None = None
+        self.processing_output: ImageProcessingResult | None = None
+        self.result_panels: dict[str, ImagePanel] = {}
+        self.comparison_panels: dict[str, ImagePanel] = {}
+        self.statistics_values: dict[str, dict[str, ctk.CTkLabel]] = {}
+        self.statistics_notes: dict[str, dict[str, ctk.CTkLabel]] = {}
+        self._run_sequence = 0
+        self._active_run_id: int | None = None
         self.status_var = StringVar(value="Choose a dataset image or open a file.")
         self.cutoff_text = StringVar(value="60")
         self.order_text = StringVar(value="2")
@@ -298,7 +314,7 @@ class ImageEdgeDetectionApp:
             hover_color="#398f83",
             text_color="#f5fffd",
             font=ctk.CTkFont(size=13, weight="bold"),
-            command=self._run_placeholder,
+            command=self._run_processing,
         )
         self.run_button.grid(row=18, column=0, sticky="ew", padx=16, pady=(4, 8))
         ctk.CTkButton(
@@ -314,7 +330,7 @@ class ImageEdgeDetectionApp:
         ).grid(row=19, column=0, sticky="ew", padx=16, pady=(0, 14))
         ctk.CTkLabel(
             sidebar,
-            text="STAGE 1  ·  INTERFACE PREVIEW",
+            text="FREQUENCY-DOMAIN PROCESSING",
             text_color="#707784",
             font=ctk.CTkFont(size=9, weight="bold"),
         ).grid(row=20, column=0, sticky="w", padx=20, pady=(0, 17))
@@ -346,7 +362,7 @@ class ImageEdgeDetectionApp:
         self.page_subtitle.grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.stage_badge = ctk.CTkLabel(
             header,
-            text="STAGE 1 · UI PREVIEW",
+            text="GAUSSIAN · BUTTERWORTH · OTSU",
             width=145,
             height=30,
             fg_color="#202c31",
@@ -382,7 +398,7 @@ class ImageEdgeDetectionApp:
         ).grid(row=0, column=0, sticky="ew", padx=22, pady=8)
         ctk.CTkLabel(
             status_bar,
-            text="ALGORITHM INTEGRATION NOT ENABLED",
+            text="LOCAL FREQUENCY-DOMAIN PROCESSING",
             text_color="#818896",
             font=ctk.CTkFont(size=9, weight="bold"),
         ).grid(row=0, column=1, sticky="e", padx=22)
@@ -391,6 +407,11 @@ class ImageEdgeDetectionApp:
         self.current_page = page
         for child in self.page_container.winfo_children():
             child.destroy()
+        self.original_panel = None
+        self.result_panels.clear()
+        self.comparison_panels.clear()
+        self.statistics_values.clear()
+        self.statistics_notes.clear()
 
         dataset_selected = page == "dataset"
         self.dataset_nav.configure(
@@ -589,14 +610,32 @@ class ImageEdgeDetectionApp:
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=4, pady=(1, 9))
 
         panel_specs = (
-            ("Original Image", "Select an image to preview the source."),
-            ("Fourier Magnitude Spectrum", "Spectrum preview will appear after processing."),
-            ("Filtered Frequency Spectrum", "Filtered spectrum is not available in Stage 1."),
-            ("High-Pass Filter Response", "Filter response is not available in Stage 1."),
-            ("Final Binary Edge Image", "Edge output is not available in Stage 1."),
+            ("original", "Original Image", "Select an image to preview the source."),
+            (
+                "magnitude",
+                "Fourier Magnitude Spectrum",
+                "Run processing to calculate the input spectrum.",
+            ),
+            (
+                "filtered_spectrum",
+                "Filtered Frequency Spectrum",
+                "The filtered spectrum will appear after processing.",
+            ),
+            (
+                "response",
+                "High-Pass Filter Response",
+                "The filter response will appear after processing.",
+            ),
+            (
+                "edges",
+                "Final Binary Edge Image",
+                "The Otsu edge image will appear after processing.",
+            ),
         )
-        self.original_panel = None
-        for index, (title, empty_message) in enumerate(panel_specs):
+        self.result_empty_states = {
+            key: empty_message for key, _, empty_message in panel_specs
+        }
+        for index, (key, title, empty_message) in enumerate(panel_specs):
             panel = ImagePanel(frame, title, empty_message)
             row, column = divmod(index, 3)
             panel.grid(
@@ -606,13 +645,14 @@ class ImageEdgeDetectionApp:
                 padx=4,
                 pady=(0, 10),
             )
+            self.result_panels[key] = panel
             if index == 0:
                 self.original_panel = panel
                 if self.selected_image is not None and self.selected_image_path is not None:
                     height, width = self.selected_image.height, self.selected_image.width
                     panel.show_image(
                         self.selected_image,
-                        f"{width} × {height}",
+                        f"{self.selected_image_path.name} · {width} × {height}",
                     )
 
         ctk.CTkLabel(
@@ -623,13 +663,25 @@ class ImageEdgeDetectionApp:
             anchor="w",
         ).grid(row=3, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
         comparison_specs = (
-            ("Original", "Select an image to prepare a comparison."),
-            ("Gaussian result", "Available after algorithm integration."),
-            ("Butterworth result", "Available after algorithm integration."),
-            ("Gaussian binary edges", "Available after algorithm integration."),
-            ("Butterworth binary edges", "Available after algorithm integration."),
+            ("original", "Original", "Select an image to prepare a comparison."),
+            ("gaussian_response", "Gaussian response", "Run Compare to populate."),
+            (
+                "butterworth_response",
+                "Butterworth response",
+                "Run Compare to populate.",
+            ),
+            (
+                "gaussian_edges",
+                "Gaussian binary edges",
+                "Run Compare to populate.",
+            ),
+            (
+                "butterworth_edges",
+                "Butterworth binary edges",
+                "Run Compare to populate.",
+            ),
         )
-        for index, (title, empty_message) in enumerate(comparison_specs):
+        for index, (key, title, empty_message) in enumerate(comparison_specs):
             panel = ImagePanel(
                 frame,
                 title,
@@ -644,13 +696,18 @@ class ImageEdgeDetectionApp:
                 padx=4,
                 pady=(0, 10),
             )
+            self.comparison_panels[key] = panel
             if index == 0 and self.selected_image is not None:
-                panel.show_image(self.selected_image)
+                detail = ""
+                if self.selected_image_path is not None:
+                    detail = self.selected_image_path.name
+                panel.show_image(self.selected_image, detail)
 
         self._build_statistics(frame, row=6)
+        if self.processing_output is not None:
+            self._render_processing_output(self.processing_output)
 
-    @staticmethod
-    def _build_statistics(frame: ctk.CTkFrame, row: int) -> None:
+    def _build_statistics(self, frame: ctk.CTkFrame, row: int) -> None:
         ctk.CTkLabel(
             frame,
             text="PROCESSING STATISTICS",
@@ -658,48 +715,74 @@ class ImageEdgeDetectionApp:
             font=ctk.CTkFont(size=10, weight="bold"),
             anchor="w",
         ).grid(row=row, column=0, columnspan=3, sticky="w", padx=4, pady=(9, 9))
-        stats = ctk.CTkFrame(
-            frame,
-            fg_color=CARD,
-            corner_radius=10,
-            border_color=BORDER,
-            border_width=1,
+        algorithms = (
+            ("Gaussian", "Butterworth")
+            if self.selected_algorithm == "Compare"
+            else (self.selected_algorithm,)
         )
-        stats.grid(row=row + 1, column=0, columnspan=3, sticky="ew", padx=4)
-        for column in range(4):
-            stats.grid_columnconfigure(column, weight=1)
         labels = (
-            "Processing time",
-            "Edge density",
-            "Mean absolute response",
-            "Response standard deviation",
+            ("processing_time_seconds", "Processing time"),
+            ("edge_density_percent", "Edge density"),
+            ("mean_absolute_response", "Mean absolute response"),
+            ("response_standard_deviation", "Response standard deviation"),
         )
-        for column, label in enumerate(labels):
-            cell = ctk.CTkFrame(stats, fg_color="transparent")
-            cell.grid(row=0, column=column, sticky="ew", padx=12, pady=13)
+        for algorithm_index, algorithm in enumerate(algorithms):
+            stats = ctk.CTkFrame(
+                frame,
+                fg_color=CARD,
+                corner_radius=10,
+                border_color=BORDER,
+                border_width=1,
+            )
+            stats.grid(
+                row=row + 1 + algorithm_index,
+                column=0,
+                columnspan=3,
+                sticky="ew",
+                padx=4,
+                pady=(0, 8),
+            )
+            stats.grid_columnconfigure(0, weight=1)
             ctk.CTkLabel(
-                cell,
-                text=label,
-                text_color=MUTED,
-                font=ctk.CTkFont(size=10),
+                stats,
+                text=f"{algorithm.upper()} STATISTICS",
+                text_color=ACCENT,
+                font=ctk.CTkFont(size=10, weight="bold"),
                 anchor="w",
-                wraplength=150,
-            ).pack(anchor="w")
-            ctk.CTkLabel(
-                cell,
-                text="—",
-                text_color="#cbd0d9",
-                font=ctk.CTkFont(size=22, weight="bold"),
-                anchor="w",
-            ).pack(anchor="w", pady=(5, 0))
-            ctk.CTkLabel(
-                cell,
-                text="Will appear after processing",
-                text_color="#747b88",
-                font=ctk.CTkFont(size=9),
-                anchor="w",
-                wraplength=155,
-            ).pack(anchor="w")
+            ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 0))
+            self.statistics_values[algorithm] = {}
+            self.statistics_notes[algorithm] = {}
+            for column, (key, label) in enumerate(labels):
+                stats.grid_columnconfigure(column, weight=1)
+                cell = ctk.CTkFrame(stats, fg_color="transparent")
+                cell.grid(row=1, column=column, sticky="ew", padx=12, pady=(6, 12))
+                ctk.CTkLabel(
+                    cell,
+                    text=label,
+                    text_color=MUTED,
+                    font=ctk.CTkFont(size=10),
+                    anchor="w",
+                    wraplength=150,
+                ).pack(anchor="w")
+                value_label = ctk.CTkLabel(
+                    cell,
+                    text="—",
+                    text_color="#cbd0d9",
+                    font=ctk.CTkFont(size=19, weight="bold"),
+                    anchor="w",
+                )
+                value_label.pack(anchor="w", pady=(4, 0))
+                note_label = ctk.CTkLabel(
+                    cell,
+                    text="Will appear after processing",
+                    text_color="#747b88",
+                    font=ctk.CTkFont(size=9),
+                    anchor="w",
+                    wraplength=155,
+                )
+                note_label.pack(anchor="w")
+                self.statistics_values[algorithm][key] = value_label
+                self.statistics_notes[algorithm][key] = note_label
 
     def _select_dataset_image(self, path: Path) -> None:
         try:
@@ -729,6 +812,7 @@ class ImageEdgeDetectionApp:
         self.selected_image_path = path
         self.selected_image = image
         height, width = image.height, image.width
+        self._invalidate_results()
         self.status_var.set(f"Selected {path.name} · {width} × {height} px")
         if self.current_page == "dataset":
             self._show_page("processing")
@@ -736,8 +820,15 @@ class ImageEdgeDetectionApp:
             self._show_page(self.current_page)
 
     def _on_algorithm_change(self, algorithm: str) -> None:
-        self.selected_algorithm = algorithm
+        if algorithm == self.selected_algorithm:
+            return
+        if algorithm not in ("Gaussian", "Butterworth", "Compare"):
+            self.status_var.set(f"Unsupported algorithm selection: {algorithm}")
+            return
+        self.selected_algorithm = cast(AlgorithmMode, algorithm)
         self._update_order_control_state()
+        self._invalidate_results()
+        self.status_var.set("Algorithm changed. Run processing to refresh results.")
 
     def _update_order_control_state(self) -> None:
         enabled = self.selected_algorithm != "Gaussian"
@@ -746,7 +837,11 @@ class ImageEdgeDetectionApp:
         self.order_entry.configure(state=state)
 
     def _on_cutoff_slider(self, value: float) -> None:
-        self.cutoff_radius = float(value)
+        new_radius = float(value)
+        if new_radius != self.cutoff_radius:
+            self.cutoff_radius = new_radius
+            self._invalidate_results()
+            self.status_var.set("Cutoff radius changed. Run processing to refresh results.")
         self.cutoff_text.set(f"{self.cutoff_radius:g}")
 
     def _commit_cutoff(self, _event: object = None) -> None:
@@ -758,12 +853,21 @@ class ImageEdgeDetectionApp:
             self.cutoff_text.set(f"{self.cutoff_radius:g}")
             self.status_var.set("Cutoff radius R must be a number from 1 to 256.")
             return
+        changed = value != self.cutoff_radius
+        if changed:
+            self._invalidate_results()
         self.cutoff_radius = value
         self.cutoff_slider.set(value)
         self.cutoff_text.set(f"{value:g}")
+        if changed:
+            self.status_var.set("Cutoff radius changed. Run processing to refresh results.")
 
     def _on_order_slider(self, value: float) -> None:
-        self.butterworth_order = int(round(value))
+        new_order = int(round(value))
+        if new_order != self.butterworth_order:
+            self.butterworth_order = new_order
+            self._invalidate_results()
+            self.status_var.set("Butterworth order changed. Run processing to refresh results.")
         self.order_text.set(str(self.butterworth_order))
 
     def _commit_order(self, _event: object = None) -> None:
@@ -776,16 +880,231 @@ class ImageEdgeDetectionApp:
             self.order_text.set(str(self.butterworth_order))
             self.status_var.set("Butterworth order n must be an integer from 1 to 10.")
             return
+        changed = value != self.butterworth_order
+        if changed:
+            self._invalidate_results()
         self.butterworth_order = value
         self.order_slider.set(value)
         self.order_text.set(str(value))
+        if changed:
+            self.status_var.set("Butterworth order changed. Run processing to refresh results.")
 
-    def _run_placeholder(self) -> None:
+    def _run_processing(self) -> None:
+        if self.selected_image is None or self.selected_image_path is None:
+            self.status_var.set("Choose a dataset or external image before processing.")
+            return
+        if self._active_run_id is not None:
+            return
+
+        self._run_sequence += 1
+        run_id = self._run_sequence
+        self._active_run_id = run_id
+        image = self.selected_image.copy()
+        filename = self.selected_image_path.name
+        category = (
+            self.selected_image_path.parent.name
+            if any(
+                self.selected_image_path in paths
+                for paths in self.snapshot.images_by_category.values()
+            )
+            else "external"
+        )
+        algorithm = self.selected_algorithm
+        radius = self.cutoff_radius
+        order = self.butterworth_order
+        self.processing_output = None
+        self.run_button.configure(state="disabled", text="Processing…")
+        self.status_var.set(f"Processing {algorithm} · please wait…")
+        self._clear_processing_display()
+        Thread(
+            target=self._process_in_background,
+            args=(run_id, image, filename, category, algorithm, radius, order),
+            daemon=True,
+        ).start()
+
+    def _process_in_background(
+        self,
+        run_id: int,
+        image: Image.Image,
+        filename: str,
+        category: str,
+        algorithm: AlgorithmMode,
+        radius: float,
+        order: int,
+    ) -> None:
+        try:
+            output = process_image(
+                image,
+                filename,
+                category,
+                algorithm,
+                radius,
+                order,
+            )
+        except Exception as error:
+            LOGGER.exception("Image processing failed for %s", filename)
+            self.root.after(0, self._processing_failed, run_id, error)
+            return
+        self.root.after(0, self._processing_succeeded, run_id, output)
+
+    def _processing_failed(self, run_id: int, error: Exception) -> None:
+        if self._active_run_id != run_id:
+            return
+        self._active_run_id = None
+        self.run_button.configure(state="normal", text="Run processing")
+        self.status_var.set(f"Processing failed: {error}")
+        self._clear_processing_display()
+
+    def _processing_succeeded(
+        self, run_id: int, output: ImageProcessingResult
+    ) -> None:
+        if self._active_run_id != run_id:
+            return
+        self._active_run_id = None
+        self.processing_output = output
+        self.run_button.configure(state="normal", text="Run processing")
+        self._render_processing_output(output)
         self.status_var.set(
-            "Processing is not implemented in Stage 1. The workspace is ready for integration."
+            f"Completed {output.algorithm_mode} processing · "
+            f"{len(output.algorithm_results)} result(s)"
         )
 
+    def _invalidate_results(self) -> None:
+        self._run_sequence += 1
+        self.processing_output = None
+        if self._active_run_id is not None:
+            self._active_run_id = None
+            self.run_button.configure(state="normal", text="Run processing")
+        self._clear_processing_display()
+
+    def _clear_processing_display(self) -> None:
+        for key, panel in self.result_panels.items():
+            if key == "original" and self.selected_image is not None:
+                detail = ""
+                if self.selected_image_path is not None:
+                    detail = (
+                        f"{self.selected_image_path.name} · "
+                        f"{self.selected_image.width} × {self.selected_image.height}"
+                    )
+                panel.show_image(self.selected_image, detail)
+            else:
+                panel.show_empty_state(self.result_empty_states[key])
+
+        for key, panel in self.comparison_panels.items():
+            if key == "original" and self.selected_image is not None:
+                panel.show_image(self.selected_image)
+            elif key != "original":
+                panel.show_empty_state("Run Compare to populate.")
+
+        for values in self.statistics_values.values():
+            for value_label in values.values():
+                value_label.configure(text="—")
+        for notes in self.statistics_notes.values():
+            for note_label in notes.values():
+                note_label.configure(text="Will appear after processing")
+
+    def _render_processing_output(self, output: ImageProcessingResult) -> None:
+        if not self.result_panels:
+            return
+        filename = (
+            self.selected_image_path.name
+            if self.selected_image_path is not None
+            else ""
+        )
+        width, height = output.source_size
+        self.result_panels["original"].show_array(
+            output.grayscale_image,
+            detail=f"{filename} · {width} × {height} px",
+        )
+        self.result_panels["magnitude"].show_array(output.magnitude_spectrum)
+
+        result_by_algorithm = {
+            result.algorithm: result for result in output.algorithm_results
+        }
+        if output.algorithm_mode == "Compare":
+            ordered_results = (
+                result_by_algorithm["Gaussian"],
+                result_by_algorithm["Butterworth"],
+            )
+            self.result_panels["filtered_spectrum"].show_arrays(
+                tuple(
+                    (result.filtered_magnitude_spectrum, result.algorithm)
+                    for result in ordered_results
+                )
+            )
+            self.result_panels["response"].show_arrays(
+                tuple(
+                    (
+                        result.postprocessed.normalized_response,
+                        result.algorithm,
+                    )
+                    for result in ordered_results
+                )
+            )
+            self.result_panels["edges"].show_arrays(
+                tuple(
+                    (result.postprocessed.edge_map, result.algorithm)
+                    for result in ordered_results
+                )
+            )
+            self.comparison_panels["original"].show_array(output.grayscale_image)
+            self.comparison_panels["gaussian_response"].show_array(
+                result_by_algorithm["Gaussian"].postprocessed.normalized_response
+            )
+            self.comparison_panels["butterworth_response"].show_array(
+                result_by_algorithm["Butterworth"].postprocessed.normalized_response
+            )
+            self.comparison_panels["gaussian_edges"].show_array(
+                result_by_algorithm["Gaussian"].postprocessed.edge_map
+            )
+            self.comparison_panels["butterworth_edges"].show_array(
+                result_by_algorithm["Butterworth"].postprocessed.edge_map
+            )
+        else:
+            result = output.algorithm_results[0]
+            self.result_panels["filtered_spectrum"].show_array(
+                result.filtered_magnitude_spectrum
+            )
+            self.result_panels["response"].show_array(
+                result.postprocessed.normalized_response
+            )
+            self.result_panels["edges"].show_array(result.postprocessed.edge_map)
+            for key, panel in self.comparison_panels.items():
+                if key == "original":
+                    panel.show_array(output.grayscale_image)
+                else:
+                    panel.show_empty_state("Run Compare to populate.")
+
+        for result in output.algorithm_results:
+            values = self.statistics_values.get(result.algorithm)
+            notes = self.statistics_notes.get(result.algorithm)
+            if values is None or notes is None:
+                continue
+            formatted = {
+                "processing_time_seconds": (
+                    f"{result.processing_time_seconds:.4f}",
+                    "seconds",
+                ),
+                "edge_density_percent": (
+                    f"{result.edge_density_percent:.2f}",
+                    "%",
+                ),
+                "mean_absolute_response": (
+                    f"{result.mean_absolute_response:.4f}",
+                    "intensity",
+                ),
+                "response_standard_deviation": (
+                    f"{result.response_standard_deviation:.4f}",
+                    "intensity",
+                ),
+            }
+            for key, (value, unit) in formatted.items():
+                if key in values and key in notes:
+                    values[key].configure(text=value)
+                    notes[key].configure(text=unit)
+
     def _reset(self) -> None:
+        self._invalidate_results()
         self.selected_algorithm = "Gaussian"
         self.algorithm_selector.set(self.selected_algorithm)
         self._update_order_control_state()

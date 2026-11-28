@@ -43,7 +43,8 @@ ImageEdgeDetection/
 └── requirements.txt
 ```
 
-Các module Fourier, Gaussian và Butterworth đã có phần xử lý thuật toán. Giao diện và trình chạy thực nghiệm chưa được triển khai.
+Các module Fourier, Gaussian và Butterworth cung cấp xử lý thuật toán; giao diện
+desktop và trình chạy thực nghiệm dùng lại các module này.
 
 ## Bộ lọc thông cao Butterworth
 
@@ -102,7 +103,7 @@ Kiểm tra các thư viện đã cài:
 python -c "import numpy, cv2, matplotlib, PIL; print('Các thư viện đã sẵn sàng')"
 ```
 
-## Chạy giao diện desktop (Stage 1)
+## Chạy giao diện desktop
 
 Từ thư mục gốc của dự án, chạy:
 
@@ -110,9 +111,10 @@ Từ thư mục gốc của dự án, chạy:
 python main.py
 ```
 
-Giao diện Stage 1 hỗ trợ duyệt và xem trước ảnh trong dataset, chọn ảnh ngoài,
-điều chỉnh các tham số giao diện và xem trước bố cục workspace. Tích hợp thuật
-toán xử lý sẽ được thực hiện ở giai đoạn tiếp theo.
+Giao diện hỗ trợ duyệt ảnh trong dataset, chọn ảnh ngoài, xử lý Gaussian,
+Butterworth hoặc so sánh cả hai, và xem phổ tần số, đáp ứng, ảnh biên Otsu cùng
+các thống kê cho từng thuật toán. Tham số `R` dùng ánh xạ nửa-gain như trình
+chạy thực nghiệm; tham số `n` chỉ áp dụng cho Butterworth.
 
 ## Các giai đoạn phát triển
 
@@ -123,4 +125,4 @@ toán xử lý sẽ được thực hiện ở giai đoạn tiếp theo.
 5. Cài đặt bộ lọc thông cao Butterworth.
 6. Kết hợp thuật toán và hiển thị kết quả.
 7. Thực nghiệm, đánh giá và so sánh.
-8. Xây dựng GUI desktop (Stage 1) và tích hợp xử lý ở các giai đoạn tiếp theo.
+8. Xây dựng GUI desktop và tích hợp các thuật toán xử lý ảnh.
