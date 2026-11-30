@@ -585,6 +585,27 @@ def test_analysis_distinguishes_gaussian_noise_from_edge_preserving_noise() -> N
     assert recommend_preprocessing(edge_analysis).method == "bilateral"
 
 
+def test_automatic_mode_filters_moderate_noise_with_strong_edges() -> None:
+    pattern = np.tile(
+        np.where(np.arange(128) // 8 % 2, 200, 55).astype(np.float32),
+        (128, 1),
+    )
+    random = np.random.default_rng(42)
+    noisy_image = np.clip(
+        pattern + random.normal(0, 4, pattern.shape),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    analysis = analyze_grayscale_image(noisy_image)
+    selection = select_preprocessing(noisy_image, "automatic")
+    processed_image = apply_preprocessing(noisy_image, selection.applied_config)
+
+    assert 5.5 <= analysis.noise_estimate < 8.0
+    assert selection.applied_config.method == "bilateral"
+    assert not np.array_equal(processed_image, noisy_image)
+
+
 def test_impulse_noise_takes_priority_over_overlapping_findings() -> None:
     image = np.full((64, 64), 120, dtype=np.uint8)
     random = np.random.default_rng(7)

@@ -138,7 +138,7 @@ def analyze_grayscale_image(image: np.ndarray) -> ImageAnalysis:
     )
     low_contrast = contrast < 32.0 and not underexposed and not overexposed
     salt_pepper_noise = salt_pepper_percent >= 0.1
-    noisy = noise_estimate >= 8.0
+    noisy = noise_estimate >= 5.5
     edge_rich = edge_density_percent >= 8.0
 
     conditions = tuple(

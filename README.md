@@ -138,7 +138,7 @@ nhau. Nút `Compare Preprocessing` so sánh OFF với trạng thái MANUAL hoặ
 AUTOMATIC trên cùng ảnh, thuật toán, `R`, `n`.
 
 Các ngưỡng hiện tại để kết quả có thể giải thích và lặp lại: noise estimate
-`>= 8`, isolated salt/pepper `>= 0.1%`, mật độ gradient cạnh `>= 8%`, độ lệch
+`>= 5.5`, isolated salt/pepper `>= 0.1%`, mật độ gradient cạnh `>= 8%`, độ lệch
 chuẩn tương phản `< 32`, thiếu sáng khi mean `< 70` (hoặc `< 100` với ít nhất
 35% pixel `<= 40`), quá sáng khi mean `> 190` (hoặc `> 160` với ít nhất 35%
 pixel `>= 220`). Tham số tự động là median `3×3`, Gaussian `5×5`, bilateral
